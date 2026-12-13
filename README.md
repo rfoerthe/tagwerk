@@ -830,29 +830,51 @@ Menüleiste zeichnet die App selbst (`src/glyphs.rs`).
 <summary>Testdaten</summary>
 <br>
 
-`testdata/testdb.sh` erzeugt eine Testdatenbank, die immer bis gestern reicht: 18 volle
-Kalendermonate plus die Tage des laufenden Monats, Wochensummen um 39 Stunden ± 8 %.
-Kein Werktag bleibt ohne Eintrag: Die bundesweiten Feiertage sind als „Feiertag“
-eingetragen, dazu 30 Urlaubstage im Jahr (Karwoche, Brückentag nach Himmelfahrt, zwei bis
-drei Wochen im Sommer, eine Herbstwoche, zwischen den Jahren, Heiligabend und Silvester als
-halbe Tage, der Rest einzeln) und 6 Tage Zeitausgleich (zuerst Brückentage, sonst
-Freitage). Die Mehrarbeit dafür ist über das Jahr verteilt, das Zeitkonto pendelt um null.
-Alle sechs Monate gibt es einen Tag Sonderurlaub; am Samstag der Woche davor wird 4 bis 6
-Stunden gearbeitet (mit „Heute erfassen“ – im Saldo zählt das nur, wenn die
-Arbeitszeitregeln es vorsehen).
-An rund 25 % der Tage gibt es Arbeit ohne Mac (Meeting,
-Telefonat, Networking, Sonstiges – bei gesperrtem Mac, vor dem Beginn oder nach dem Ende,
-auch Meeting und Telefonat direkt hintereinander als zwei Abschnitte), dazu alle sechs
-Wochen dieselben Regelverstöße: zu kurze Ruhezeit, Arbeit vor 7 und nach 22 Uhr, zu wenig
-Pause. An rund 10 % der Tage wird außerdem mehr als 6 Stunden ohne Pause durchgearbeitet.
-Datenbank und Markdown-Quelle landen in `target/testdata/` und werden bei jedem Aufruf
-neu erzeugt.
+`testdata/testdb.sh` baut die Testdaten in einem temporären Verzeichnis auf. Erst nach
+erfolgreicher Prüfung ersetzt das Skript die Dateien `target/testdata/tagwerk.db` und
+`target/testdata/testdaten.md`. Die Daten umfassen 18 volle Kalendermonate und den
+laufenden Monat bis gestern. Jeder Werktag hat einen Eintrag.
 
 ```bash
-testdata/testdb.sh             # target/testdata/tagwerk.db neu bauen
-testdata/testdb.sh --install   # zusätzlich als zentrale Datenbank einsetzen
+testdata/testdb.sh             # neu erzeugen und prüfen
+testdata/testdb.sh --check     # vorhandene Testdaten in einer Kopie erneut prüfen
+testdata/testdb.sh --install   # neu erzeugen, prüfen und als zentrale Datenbank einsetzen
 testdata/testdb.sh --restore   # die echten Daten zurückholen
 ```
+
+**Arbeitszeiten und Abwesenheiten.** Die Arbeitswoche hat 39 Stunden, während einer
+vierwöchigen Teilzeitphase 35 Stunden. Die Mindestpause steigt in dieser Zeit von
+15 auf 20 Minuten. Die Wochensumme weicht höchstens 8 % vom anteiligen Budget der
+Anwesenheitstage ab. Das gilt auch einschließlich der Samstagsarbeit. Halbe Tage
+und Teilwochen gehen anteilig ein. Zeitausgleich belastet weiterhin das Zeitkonto.
+Die Planung berücksichtigt Feiertage, 30 Urlaubstage und sechs Zeitausgleichstage
+je Kalenderjahr, einen Krankheitsfall und alle sechs Monate einen Tag Sonderurlaub.
+Am Samstag der Vorwoche fallen vier bis sechs Stunden Arbeit an, die im Saldo
+unberücksichtigt bleiben.
+
+**Testfälle.** Rund 25 % der Arbeitstage enthalten Arbeit ohne Mac. An rund 10 %
+wird länger als sechs Stunden ohne Pause gearbeitet. Dazu kommen die wiederkehrenden
+Hinweise zu Ruhezeiten, Pausendauer und Arbeit außerhalb des Rahmens. Die Ausgabe
+nennt die Daten der festen Testfälle, darunter rein manuelle Tage, einzelne
+Tagesgrenzen, Pausen in Meetings vor und nach 07:00 Uhr, ein 10-Minuten-Telefonat
+an der eingestellten Mindestdauer, Arbeit bis 24:00 Uhr und ein nicht gezählter
+freier Tag. Hinweise und Ruhezeiten richten sich nach der tatsächlichen Arbeit.
+Die Stunden im Zeitkonto werden aus den angezeigten Minuten im Rahmen berechnet.
+
+**Kontrolle.** Der Prüflauf importiert die Quelle mit dem lokalen Tagwerk-Binary,
+vergleicht alle acht Tabellen und prüft je Tag Uhrzeiten, Arbeit, Pausen, Soll,
+Saldo, Abwesenheit, Korrekturstatus und Hinweise im CSV-Export. Er prüft auch
+den Gesamtsaldo im Markdown-Export. Nach einem erneuten Import müssen die
+Rohdaten und die CSV-Ausgabe übereinstimmen. Bereits ein übersprungener Tag
+bricht den Aufbau ab. Einstellungen und Regelstände fehlen im Markdown-Format
+und werden daher in den Testdatenbanken separat gesetzt.
+
+`--check` verwendet den Stichtag und Startwert aus der vorhandenen Quelle.
+Manuelle Änderungen an den Testdaten werden als Abweichungen gemeldet.
+Nach dem ersten Build laufen die zusätzlichen Tests mit
+`python3 -B -m unittest discover -s testdata -v`. Für eine separate Markdown-Quelle
+unterstützt `python3 testdata/generate_testdata.py` weiterhin `--today JJJJ-MM-TT`
+und `--seed ZAHL`.
 
 Mit `--install` wird die zentrale Datenbank vorher nach
 `~/Library/Application Support/Tagwerk/vor-testdaten/` gesichert – außer sie enthält
