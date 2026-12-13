@@ -42,6 +42,21 @@ class TestGeneration(unittest.TestCase):
         self.assertEqual(g.warnings({d: g.scenarios()["actual_threshold"]})[d],
                          {"Pause 45 Min.", "außerhalb Rahmen"})
 
+    def test_pause_fixtures_keep_original_lock_and_cover_distinct_corrections(self):
+        data = g.dataset(dt.date(2026, 12, 13))
+        cases = {day.kind: day for day in data.days.values()}
+        auto = cases["automatic_pause"]
+        self.assertEqual((auto.periods[0][1] % 60, auto.periods[1][0] % 60), (37, 12))
+        self.assertEqual((auto.pause(), auto.work()), (g.H, 8 * g.H))
+        mixed = cases["mixed_pause"]
+        self.assertEqual(mixed.blocks[0][2], "Meeting")
+        self.assertEqual(mixed.breaks[0][1], mixed.blocks[0][1])
+        self.assertEqual(mixed.pause(), 75 * g.M)
+        shorter = cases["shortened_pause"]
+        self.assertEqual(shorter.periods[1][0] - shorter.periods[0][1], g.H)
+        self.assertEqual(shorter.pause(), 30 * g.M)
+        self.assertEqual(len(shorter.blocks), 2)
+
     def test_partial_import_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "conflict.md"

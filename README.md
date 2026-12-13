@@ -183,6 +183,27 @@ weist auf die frühere Tätigkeit hin. Entsprechendes gilt für Arbeit nach dem 
 An vergangenen Tagen steht im Endfeld für Feierabend und Arbeit ohne Mac 00:00 für das
 Tagesende um 24:00 Uhr.
 
+**Pausen bearbeiten.** Der Inspektor zeigt die Uhrzeiten, die Dauer und die Herkunft
+jeder Pause. In der Wochenansicht erreichst du dieselben Aktionen per Rechtsklick.
+
+- **Automatisch** ist eine Lücke zwischen Arbeitsabschnitten, etwa bei gesperrtem Mac.
+  Wähle zum Entfernen das Minus im Inspektor oder „Pause entfernen …“ in der Woche.
+  Bestätige den Grund für die Arbeit ohne Mac. Die ursprünglichen Sperrzeiten bleiben
+  erhalten.
+- **Manuell** zeigt eine selbst eingetragene Pause. Das Minus entfernt den Eintrag
+  direkt. Eine darunterliegende Tätigkeit wird wieder sichtbar.
+- **Kombiniert** fasst manuelle und automatisch erkannte Teile einer zusammenhängenden
+  Pause zusammen. Beim Entfernen gilt der gewählte Grund nur für die automatischen
+  Lücken. Bereits erfasste Tätigkeiten bleiben erhalten.
+
+Über „Ändern …“ kannst du die Pause verkürzen, verlängern oder verschieben. Änderst du
+eine automatische Pause von 12:00–13:00 auf 12:15–12:45 Uhr, werden beide Viertelstunden
+am Rand mit dem gewählten Grund erfasst. Auch kürzere Randstücke werden exakt übernommen.
+Für die verbleibende Pause gilt die Mindestpause des Tages. Möchtest du der gesamten
+Pause eine neue Tätigkeit zuweisen, wähle „Arbeit ohne Mac …“ im Inspektor oder
+„Als Arbeit ohne Mac erfassen …“ in der Woche. Das ersetzt auch bisher verdeckte
+Tätigkeiten. Mit ⌘Z widerrufst du die gesamte Änderung in einem Schritt.
+
 **Arbeit ohne Mac** hat einen Grund aus der Auswahlbox (Meeting, Telefonat, Networking,
 Sonstiges). Wer Arbeit ohne Mac über eine Pause legt, kürzt die Pause. Wer umgekehrt
 eine Pause in ein Meeting einträgt, erhält den ursprünglichen Termin. Beim Verschieben
@@ -326,8 +347,8 @@ zu „Woche“ zeigt die Woche des ausgewählten Tags. In der Menüleisten-App e
   Ein neuer Arbeitsbeginn kann direkt am Ende einer manuellen Pause liegen, ein
   Feierabend direkt an ihrem Anfang. Auch beim Eintragen oder Verschieben der
   Pause dürfen Arbeitsbeginn und Feierabend nicht in die Pause fallen.
-  Ein Rechtsklick auf eine manuelle Pause bietet „Pause ändern …“ und das Entfernen an.
-  Im Inspektor öffnet „Ändern …“ denselben Dialog. Mit ⌘Z widerrufst du die Änderung.
+  Bei einer bestehenden Pause bietet der Rechtsklick „Pause ändern …“, Entfernen
+  und „Als Arbeit ohne Mac erfassen …“ an. Im Inspektor öffnet „Ändern …“ denselben Dialog.
 - Ein Rechtsklick zeigt als Menü alles, was an der Stelle geht: Tag bearbeiten, Uhrzeit
   kopieren, Arbeit ohne Mac eintragen oder löschen, Arbeitsbeginn bzw. Feierabend ändern
   (mit Uhrzeit-Feld) oder zurücksetzen und – an Arbeitstagen, auch künftigen –
@@ -856,7 +877,8 @@ unberücksichtigt bleiben.
 wird länger als sechs Stunden ohne Pause gearbeitet. Dazu kommen die wiederkehrenden
 Hinweise zu Ruhezeiten, Pausendauer und Arbeit außerhalb des Rahmens. Die Ausgabe
 nennt die Daten der festen Testfälle, darunter rein manuelle Tage, einzelne
-Tagesgrenzen, Pausen in Meetings vor und nach 07:00 Uhr, ein 10-Minuten-Telefonat
+Tagesgrenzen, eine sekundengenaue Sperre, eine mit einem Meeting kombinierte Pause,
+eine verkürzte Pause mit zwei Telefonaten, Pausen vor und nach 07:00 Uhr, ein 10-Minuten-Telefonat
 an der eingestellten Mindestdauer, Arbeit bis 24:00 Uhr und ein nicht gezählter
 freier Tag. Hinweise und Ruhezeiten richten sich nach der tatsächlichen Arbeit.
 Die Stunden im Zeitkonto werden aus den angezeigten Minuten im Rahmen berechnet.

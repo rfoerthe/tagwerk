@@ -18,7 +18,7 @@
 use crate::about;
 use crate::palette;
 use crate::day::{
-    fmt_clock, secs_of, Absence, AbsenceKind, Activity, Break, Day, DayRecord, FreeDay, Span, WorkBlock, DAY_END,
+    fmt_clock, secs_of, Absence, AbsenceKind, Activity, Break, Day, DayRecord, FreeDay, Pause, Span, WorkBlock, DAY_END,
 };
 use crate::rules::{self, Settings, Warning};
 use crate::settings_window;
@@ -293,6 +293,8 @@ struct Inspector {
     start_picker: Retained<NSDatePicker>,
     end_picker: Retained<NSDatePicker>,
     breaks: BreakControls,
+    pause_list: Retained<NSStackView>,
+    pause_entries: Vec<Pause>,
     activity_hint: Retained<NSTextField>,
     work_from: Retained<NSDatePicker>,
     work_to: Retained<NSDatePicker>,
@@ -750,6 +752,11 @@ impl Corrections {
             _ => 0,
         };
         result.work = pick(&day.work, &done.work_until(end), &target.work_until(end), "Arbeit ohne Mac", &mut kept);
+        // Bei einer verschobenen Pause bilden Nachtrag und Pauseneintrag einen
+        // Schritt. Ein einseitiger Widerruf würde eine Lücke verlieren oder verdoppeln.
+        if !kept.is_empty() && done.periods.is_none() && done.breaks != target.breaks && done.work != target.work {
+            return Rewind::Refused(RewindBlock::Changed(kept));
+        }
         result.end = pick(&day.end, &done.end, &target.end, "Feierabend", &mut kept);
         result.absence = pick(&day.absence, &done.absence, &target.absence, "Abwesenheit", &mut kept);
         result.free_day = pick(&day.free_day, &done.free_day, &target.free_day, "Erfasste Zeit zählen", &mut kept);
@@ -1466,22 +1473,17 @@ define_class!(
 
         #[unsafe(method(changeBreak:))]
         fn change_break(&self, sender: Option<&NSButton>) {
-            let Some(index) = sender.map(|b| b.tag() as usize) else { return };
-            let selected = model(|m| {
-                let date = m.inspector.as_ref()?.date;
-                let b = m.day(date)?.breaks.get(index)?;
-                Some((date, Span::new(b.from, b.to)))
-            });
-            if let Some((date, span)) = selected {
-                show_break_dialog(date, span, Some(span), None);
-            }
+            selected_pause(sender, week_view::BreakAction::Edit);
         }
 
         #[unsafe(method(removeBreak:))]
         fn remove_break(&self, sender: Option<&NSButton>) {
-            if let Some(b) = sender {
-                apply(Edit::RemoveBreak(b.tag() as usize), true);
-            }
+            selected_pause(sender, week_view::BreakAction::Remove);
+        }
+
+        #[unsafe(method(bookBreak:))]
+        fn book_break(&self, sender: Option<&NSButton>) {
+            selected_pause(sender, week_view::BreakAction::Book);
         }
 
         #[unsafe(method(addWork:))]
@@ -2024,14 +2026,20 @@ fn settings_changed() {
 
 // ---------- Inspektor ----------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseChange {
+    Move(Span, Activity),
+    Remove(Activity),
+    Book(Activity),
+}
+
 /// Was im Inspektor geändert wurde.
 #[derive(Clone, Debug)]
 enum Edit {
     SetStart(Option<i64>),
     SetEnd(Option<i64>),
     AddBreak(i64, i64),
-    ChangeBreak(Span, i64, i64),
-    RemoveBreak(usize),
+    Pause(Pause, PauseChange),
     AddWork(i64, i64, String),
     RemoveWork(usize),
     /// Arbeit ohne Mac in diesem Bereich löschen (aus der Wochenansicht).
@@ -2051,8 +2059,9 @@ impl Edit {
             Edit::SetStart(_) => "Arbeitsbeginn ändern",
             Edit::SetEnd(_) => "Feierabend ändern",
             Edit::AddBreak(..) => "Pause eintragen",
-            Edit::ChangeBreak(..) => "Pause ändern",
-            Edit::RemoveBreak(_) => "Pause entfernen",
+            Edit::Pause(_, PauseChange::Move(..)) => "Pause ändern",
+            Edit::Pause(_, PauseChange::Remove(_)) => "Pause entfernen",
+            Edit::Pause(_, PauseChange::Book(_)) => "Pause als Arbeit ohne Mac erfassen",
             Edit::AddWork(..) => "Arbeit ohne Mac eintragen",
             Edit::RemoveWork(_) | Edit::CutWork(..) => "Arbeit ohne Mac entfernen",
             Edit::SetAbsence(_) => "Abwesenheit ändern",
@@ -2067,7 +2076,7 @@ impl Edit {
         match self {
             Edit::SetStart(_) => Some(Input::Start),
             Edit::SetEnd(_) => Some(Input::End),
-            Edit::AddBreak(..) | Edit::ChangeBreak(..) | Edit::RemoveBreak(_) => Some(Input::Break),
+            Edit::AddBreak(..) | Edit::Pause(..) => Some(Input::Break),
             Edit::AddWork(..) | Edit::RemoveWork(_) | Edit::CutWork(..) => Some(Input::Work),
             Edit::SetAbsence(_) => Some(Input::Absence),
             Edit::SetCounting(_) | Edit::ClearDay => None,
@@ -2121,6 +2130,78 @@ fn break_problem(from: i64, to: i64, min: i64) -> Option<String> {
     }
 }
 
+const STALE_PAUSE: &str = "Die Pause hat sich inzwischen geändert. Bitte öffne sie erneut.";
+
+fn pause_problem(day: &Day, sp: Span, settings: &Settings, now: NaiveDateTime, running: bool) -> Option<String> {
+    if day.date > now.date() {
+        return Some(FUTURE_TEXT.to_string());
+    }
+    let clock = secs_of(now.time());
+    if day.date == now.date() && sp.to > clock {
+        return Some(format!("Zeiten nach jetzt ({} Uhr) lassen sich nicht eintragen.", fmt_clock(clock)));
+    }
+    if let Some(problem) = break_problem(sp.from, sp.to, settings.rules(day.date).min_pause) {
+        return Some(problem);
+    }
+    if day.breaks.iter().any(|b| b.from < sp.to && b.to > sp.from)
+        || day.pauses(settings).iter().any(|g| g.from < sp.to && g.to > sp.from)
+    {
+        return Some("Die Pause überschneidet sich mit einer anderen Pause.".into());
+    }
+    if !day.break_windows(settings, now, running).iter().any(|w| w.from <= sp.from && sp.to <= w.to) {
+        return Some("Die Pause muss in einem Arbeitsabschnitt liegen. Am Tagesrand bitte Arbeitsbeginn oder Feierabend ändern.".into());
+    }
+    None
+}
+
+/// Die ganze Korrektur vor dem Schreiben auf einer Kopie berechnen. Auch nach
+/// einem externen Update darf ein offenes Blatt keine andere Lücke bearbeiten.
+fn revised_pause(
+    day: &Day,
+    pause: &Pause,
+    change: PauseChange,
+    settings: &Settings,
+    now: NaiveDateTime,
+    running: bool,
+) -> Result<Day, String> {
+    if !day.pause_entries(settings).contains(pause) {
+        return Err(STALE_PAUSE.into());
+    }
+    let cleanup = matches!(change, PauseChange::Remove(_)) && pause.automatic.is_empty();
+    if day.locks_entries() || (!cleanup && day.uncounted()) {
+        return Err("An diesem Tag lässt sich die Pause nicht ändern.".into());
+    }
+    if !cleanup && (day.date > now.date() || day.date == now.date() && pause.span.to > secs_of(now.time())) {
+        return Err("Die Pause liegt in der Zukunft.".into());
+    }
+    let mut result = day.clone();
+    match change {
+        PauseChange::Book(activity) => {
+            result.add_work(pause.span.from, pause.span.to, activity.note());
+        }
+        PauseChange::Remove(activity) => result.release_pause(pause, None, activity),
+        PauseChange::Move(new, activity) => {
+            if new == pause.span {
+                return Ok(result);
+            }
+            // Für die Prüfung nur diese Pause schließen. Andere Lücken bleiben
+            // Hindernisse. Eine Korrektur darf auch kurze Randstücke freigeben.
+            let mut base = day.clone();
+            base.release_pause(pause, None, activity);
+            if let Some(reason) = pause_problem(&base, new, settings, now, running) {
+                return Err(reason);
+            }
+            result.release_pause(pause, Some(new), activity);
+            // Bleibt die gewünschte Lücke automatisch bestehen, reicht der
+            // Arbeitsnachtrag. Eine Verlängerung braucht eine Überlagerung.
+            if !result.pauses(settings).contains(&new) {
+                result.add_break(new.from, new.to);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Warum der Tag `d` die Änderung `edit` nicht annimmt (`None`: Sie geht): Zeiten in der
 /// Zukunft (an künftigen Tagen geht nur eine Abwesenheit, heute nichts nach `now`), ein
 /// Arbeitsbeginn nicht vor dem Feierabend (siehe [`crate::day::bounds_in_order`]) oder eine
@@ -2129,7 +2210,7 @@ fn refusal(d: &Day, edit: &Edit, settings: &Settings, now: NaiveDateTime, runnin
     let today = now.date();
     let latest = match edit {
         Edit::SetStart(Some(t)) | Edit::SetEnd(Some(t)) => Some(*t),
-        Edit::AddBreak(_, to) | Edit::ChangeBreak(_, _, to) | Edit::AddWork(_, to, _) => Some(*to),
+        Edit::AddWork(_, to, _) => Some(*to),
         _ => None,
     };
     if d.date > today && (latest.is_some() || matches!(edit, Edit::SetCounting(_))) {
@@ -2157,25 +2238,8 @@ fn refusal(d: &Day, edit: &Edit, settings: &Settings, now: NaiveDateTime, runnin
             "Der Feierabend muss nach dem Arbeitsbeginn um {} Uhr liegen.",
             fmt_clock(start.unwrap_or_default())
         )),
-        Edit::AddBreak(from, to) | Edit::ChangeBreak(_, from, to) => {
-            if let Some(problem) = break_problem(from, to, settings.rules(d.date).min_pause) {
-                return Some(problem);
-            }
-            let mut base = d.clone();
-            if let Edit::ChangeBreak(old, ..) = *edit {
-                let Some(i) = break_index(&base, old) else {
-                    return Some("Die Pause wurde inzwischen geändert. Bitte öffne sie erneut.".into());
-                };
-                base.breaks.remove(i);
-            }
-            if base.breaks.iter().any(|b| b.from < to && b.to > from) {
-                return Some("Die Pause überschneidet sich mit einer eingetragenen Pause.".into());
-            }
-            if !base.break_windows(settings, now, running).iter().any(|w| w.from <= from && to <= w.to) {
-                return Some("Die Pause muss in einem Arbeitsabschnitt liegen. Am Tagesrand bitte Arbeitsbeginn oder Feierabend ändern.".into());
-            }
-            None
-        }
+        Edit::Pause(ref pause, change) => revised_pause(d, pause, change, settings, now, running).err(),
+        Edit::AddBreak(from, to) => pause_problem(d, Span::new(from, to), settings, now, running),
         Edit::SetAbsence(Some(a)) if !settings.is_workday(d.date) && d.absence != Some(a) => {
             Some(FREE_DAY_ABSENCE.to_string())
         }
@@ -2224,7 +2288,7 @@ fn before_first_text(days: &[Day], date: NaiveDate, settings: &Settings, today: 
 fn refuses(d: &Day, edit: &Edit) -> bool {
     let locked = d.locks_entries() && !matches!(edit, Edit::SetAbsence(_) | Edit::ClearDay);
     let uncounted =
-        d.uncounted() && matches!(edit, Edit::SetStart(Some(_)) | Edit::SetEnd(Some(_)) | Edit::AddBreak(..) | Edit::ChangeBreak(..));
+        d.uncounted() && matches!(edit, Edit::SetStart(Some(_)) | Edit::SetEnd(Some(_)) | Edit::AddBreak(..));
     locked || uncounted
 }
 
@@ -2380,7 +2444,15 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
             let clears = matches!(edit, Edit::SetAbsence(a) if d.clears_for_absence(a, today));
             let snapshot = if clears || matches!(edit, Edit::ClearDay) { Corrections::whole } else { Corrections::of };
             let mut before = snapshot(d);
-            rejected = refusal(d, &edit, settings, now, status.is_some_and(Status::running));
+            let running = status.is_some_and(Status::running);
+            if let Edit::Pause(ref pause, change) = edit {
+                match revised_pause(d, pause, change, settings, now, running) {
+                    Ok(updated) => *d = updated,
+                    Err(message) => rejected = Some(message),
+                }
+            } else {
+                rejected = refusal(d, &edit, settings, now, running);
+            }
             let refused = refuses(d, &edit) || rejected.is_some();
             match edit {
                 _ if refused => {}
@@ -2405,17 +2477,7 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
                     d.set_end(e);
                 }
                 Edit::AddBreak(from, to) => d.add_break(from, to),
-                Edit::ChangeBreak(old, from, to) => {
-                    if let Some(i) = break_index(d, old) {
-                        d.breaks.remove(i);
-                        d.add_break(from, to);
-                    }
-                }
-                Edit::RemoveBreak(i) => {
-                    if i < d.breaks.len() {
-                        d.breaks.remove(i);
-                    }
-                }
+                Edit::Pause(..) => {} // oben als Ganzes angewendet
                 Edit::AddWork(from, to, ref note) => d.add_work(from, to, note),
                 Edit::RemoveWork(i) => {
                     if let Some(w) = d.visible_work().get(i) {
@@ -2449,7 +2511,7 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
                 before.live = status.filter(|s| matches!(s, Status::Break(_) | Status::Away(..)));
                 before.suspended_at = before.live.map(|_| secs_of(now.time()));
             }
-            if today && matches!(edit, Edit::SetStart(_) | Edit::AddBreak(..) | Edit::ChangeBreak(..) | Edit::AddWork(..) | Edit::RemoveBreak(_)) {
+            if today && matches!(edit, Edit::SetStart(_) | Edit::AddBreak(..) | Edit::Pause(..) | Edit::AddWork(..)) {
                 if let Some(Status::Away(since, activity)) = status.filter(|_| !refused) {
                     before.live = status;
                     after.live = Some(Status::Away(d.away_start(since, now, activity.note()), activity));
@@ -2461,6 +2523,10 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
     match result {
         None => Ok(None),
         Some(Err(e)) => Err(NotSaved::Failed(e.to_string())),
+        Some(Ok(())) if rejected.as_deref() == Some(STALE_PAUSE) => {
+            reload();
+            Err(NotSaved::Refused(None, STALE_PAUSE.into()))
+        }
         Some(Ok(())) if rejected.is_some() => Err(NotSaved::Refused(input, rejected.unwrap_or_default())),
         Some(Ok(())) => {
             let mut cut = None;
@@ -2502,6 +2568,90 @@ fn show_cut_note(date: NaiveDate, bound: Bound) {
     });
     if let Some(label) = label {
         label.setHidden(false);
+    }
+}
+
+/// Die angezeigte Pause adressieren, nicht den aktuellen Listenindex der Datenbank.
+fn selected_pause(sender: Option<&NSButton>, action: fn(Pause) -> week_view::BreakAction) {
+    let Some(index) = sender.map(|b| b.tag() as usize) else { return };
+    let selected = model(|m| {
+        let i = m.inspector.as_ref()?;
+        Some((i.date, i.pause_entries.get(index)?.clone()))
+    });
+    if let Some((date, pause)) = selected {
+        edit_pause(date, action(pause));
+    }
+}
+
+fn fill_pause_list(list: &NSStackView, entries: &[Pause], target: &Controller, settable: bool, locked: bool) {
+    clear(list);
+    if entries.is_empty() {
+        list.addArrangedSubview(&caption("Keine Pausen"));
+        return;
+    }
+    for (i, p) in entries.iter().enumerate() {
+        let sp = p.span;
+        let time = format!("{} – {}", fmt_clock(sp.from), fmt_clock(sp.to));
+        let row = hstack(8.0);
+        let times = label(&time);
+        times.setFont(Some(&font_digits(NSFont::systemFontSize(), font_regular())));
+        row.addArrangedSubview(&times);
+        let detail = caption(&format!("{} · {}", fmt_dur(shown_len(sp.from, sp.to)), p.origin()));
+        row.addArrangedSubview(&detail);
+        list.addArrangedSubview(&row);
+        pin_width(&row, list, 0.0);
+
+        let actions = hstack(6.0);
+        actions.setAlignment(NSLayoutAttribute::CenterY);
+        let change = button("Ändern …", sel!(changeBreak:), target);
+        let book = button("Arbeit ohne Mac …", sel!(bookBreak:), target);
+        for b in [&change, &book] {
+            b.setTag(i as isize);
+            b.setEnabled(settable);
+            actions.addArrangedSubview(b);
+        }
+        change.setToolTip(Some(&ns(&format!("Pause {time} ändern"))));
+        book.setToolTip(Some(&ns(&format!("Pause {time} als Arbeit ohne Mac erfassen"))));
+        let spacer = NSView::new(mtm());
+        spacer.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+        actions.addArrangedSubview(&spacer);
+        let remove = match symbol("minus.circle.fill", &format!("Pause {time} entfernen")) {
+            Some(img) => unsafe {
+                NSButton::buttonWithImage_target_action(&img, Some(target), Some(sel!(removeBreak:)), mtm())
+            },
+            None => button("−", sel!(removeBreak:), target),
+        };
+        remove.setBordered(false);
+        remove.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        remove.setTag(i as isize);
+        remove.setEnabled(settable || (!locked && p.automatic.is_empty()));
+        remove.setToolTip(Some(&ns(&format!("Pause {time} entfernen"))));
+        actions.addArrangedSubview(&remove);
+        list.addArrangedSubview(&actions);
+        pin_width(&actions, list, 0.0);
+        list.setCustomSpacing_afterView(9.0, &actions);
+    }
+    let hint = caption("Oben zählen nur Pausen zwischen angerechneten Arbeitszeiten.");
+    list.addArrangedSubview(&hint);
+    pin_width(&hint, list, 0.0);
+}
+
+fn refresh_pause_list() {
+    let state = model(|m| {
+        let date = m.inspector.as_ref()?.date;
+        let day = m.day(date);
+        let entries = day.map(|d| d.pause_entries(&m.settings)).unwrap_or_default();
+        let locked = day.is_some_and(Day::locks_entries);
+        let settable = !locked && !day.is_some_and(Day::uncounted) && date <= now().date();
+        let i = m.inspector.as_mut()?;
+        if entries == i.pause_entries {
+            return None;
+        }
+        i.pause_entries = entries.clone();
+        Some((i.pause_list.clone(), entries, settable, locked))
+    });
+    if let Some((list, entries, settable, locked)) = state {
+        fill_pause_list(&list, &entries, &ui().controller, settable, locked);
     }
 }
 
@@ -2597,6 +2747,7 @@ fn saved(rebuild: bool, restore: Option<Status>) {
     refresh_inspector(rebuild);
     if !rebuild {
         // Ein neuer Beginn oder Feierabend kann Arbeit ohne Mac gekürzt haben.
+        refresh_pause_list();
         refresh_work_list();
     }
     week_from_model();
@@ -3102,59 +3253,16 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
         Some(&start_note),
         &format!(
             "Sperren ab {} Min. gelten automatisch als Pause, kürzere zählen zur Arbeitszeit. \
-             Hier lassen sich zusätzliche Pausen eintragen.",
+             Automatische Pausen sind Lücken zwischen Arbeitsabschnitten. Kombinierte Pausen enthalten auch manuelle Einträge.",
             settings.rules(date).min_pause / 60
         ),
     );
-    let breaks = day.as_ref().map(|d| d.breaks.clone()).unwrap_or_default();
-    let mut last: Retained<NSView> = Retained::into_super(Retained::into_super(headline("")));
-    if breaks.is_empty() {
-        let none = label("Keine Pausen eingetragen");
-        none.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        stack.addArrangedSubview(&none);
-        last = Retained::into_super(Retained::into_super(none));
-    }
-    for (i, b) in breaks.iter().enumerate() {
-        let row = hstack(8.0);
-        row.setAlignment(NSLayoutAttribute::CenterY);
-        let times = label(&format!("{} – {}", fmt_clock(b.from), fmt_clock(b.to)));
-        times.setFont(Some(&font_digits(NSFont::systemFontSize(), font_regular())));
-        let dur = label(&fmt_dur(shown_len(b.from, b.to)));
-        dur.setFont(Some(&font_digits(NSFont::systemFontSize(), font_regular())));
-        dur.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let remove = match symbol("minus.circle.fill", "Pause entfernen") {
-            Some(img) => unsafe {
-                NSButton::buttonWithImage_target_action(&img, Some(target), Some(sel!(removeBreak:)), mtm())
-            },
-            None => button("Entfernen", sel!(removeBreak:), target),
-        };
-        remove.setBordered(false);
-        remove.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        remove.setToolTip(Some(&ns("Pause entfernen")));
-        let change = button("Ändern …", sel!(changeBreak:), target);
-        change.setTag(i as isize);
-        change.setEnabled(settable);
-        change.setToolTip(Some(&ns("Beginn oder Ende dieser Pause ändern")));
-        remove.setTag(i as isize);
-        remove.setEnabled(!locked);
-        let spacer = NSView::new(mtm());
-        spacer.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
-        row.addArrangedSubview(&times);
-        row.addArrangedSubview(&dur);
-        row.addArrangedSubview(&spacer);
-        row.addArrangedSubview(&change);
-        row.addArrangedSubview(&remove);
-        stack.addArrangedSubview(&row);
-        pin_width(&row, stack, 40.0);
-        last = Retained::into_super(row);
-    }
-    if !breaks.is_empty() {
-        let hint = caption("Oben zählt die Summe aller Lücken zwischen angerechneten Arbeitszeiten. Überschneidungen zählen einmal.");
-        stack.addArrangedSubview(&hint);
-        pin_width(&hint, stack, 40.0);
-        last = Retained::into_super(Retained::into_super(hint));
-    }
-    stack.setCustomSpacing_afterView(12.0, &last);
+    let pause_entries = day.as_ref().map(|d| d.pause_entries(&settings)).unwrap_or_default();
+    let pause_list = vstack(4.0);
+    fill_pause_list(&pause_list, &pause_entries, target, settable, locked);
+    stack.addArrangedSubview(&pause_list);
+    pin_width(&pause_list, stack, 40.0);
+    stack.setCustomSpacing_afterView(12.0, &pause_list);
     let break_error = inspector_error_label();
     stack.addArrangedSubview(&break_error);
     pin_width(&break_error, stack, 40.0);
@@ -3356,6 +3464,8 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
             start_picker,
             end_picker,
             breaks,
+            pause_list,
+            pause_entries,
             activity_hint,
             work_from,
             work_to,
@@ -3705,28 +3815,70 @@ fn week_add_work(date: NaiveDate, from: i64, to: i64, activity: Activity) {
     }
 }
 
-fn break_index(day: &Day, span: Span) -> Option<usize> {
-    day.breaks.iter().position(|b| (b.from, b.to) == (span.from, span.to))
-}
-
-fn week_break(date: NaiveDate, action: week_view::BreakAction) {
+fn edit_pause(date: NaiveDate, action: week_view::BreakAction) {
+    use week_view::BreakAction;
     match action {
-        week_view::BreakAction::Add(span) => show_break_dialog(date, span, None, None),
-        week_view::BreakAction::Edit(span) => show_break_dialog(date, span, Some(span), None),
-        week_view::BreakAction::Remove(span) => {
-            let index = model(|m| break_index(m.day(date)?, span));
-            if let Some(i) = index {
-                if let Err(e) = save(date, Edit::RemoveBreak(i), true) {
-                    report(date, e, true);
-                }
+        BreakAction::Add(span) => show_break_dialog(date, span, None, Activity::Other, None),
+        BreakAction::Edit(p) => show_break_dialog(date, p.span, Some(p), Activity::Other, None),
+        BreakAction::Remove(p) if p.automatic.is_empty() => {
+            if let Err(e) = save(date, Edit::Pause(p, PauseChange::Remove(Activity::Other)), true) {
+                report(date, e, true);
             }
         }
+        BreakAction::Remove(p) => confirm_pause_work(date, p, false),
+        BreakAction::Book(p) => confirm_pause_work(date, p, true),
     }
 }
 
-/// Die Uhrzeiten lassen sich wie im Inspektor anpassen. Ungültige Eingaben bleiben
-/// beim erneuten Anzeigen erhalten, damit nur das betroffene Feld zu ändern ist.
-fn show_break_dialog(date: NaiveDate, span: Span, original: Option<Span>, error: Option<&str>) {
+fn reason_row(reason: &NSPopUpButton) -> Retained<NSStackView> {
+    let row = hstack(8.0);
+    row.addArrangedSubview(&label("Grund"));
+    row.addArrangedSubview(reason);
+    row
+}
+
+fn confirm_pause_work(date: NaiveDate, pause: Pause, book: bool) {
+    let window = ui().window;
+    if window.attachedSheet().is_some() {
+        return;
+    }
+    let sp = pause.span;
+    let reason = activity_popup(if book { Activity::Meeting } else { Activity::Other });
+    let row = reason_row(&reason);
+    row.setFrameSize(row.fittingSize());
+    let alert = NSAlert::new(mtm());
+    let action = if book { "Als Arbeit erfassen" } else { "Pause entfernen" };
+    let detail = if book {
+        "Die Tätigkeit gilt für die gesamte Pause und ersetzt dort frühere Einträge ohne Mac."
+    } else if pause.manual.is_empty() {
+        "Die gesamte Pause wird als Arbeit ohne Mac erfasst."
+    } else {
+        "Die manuelle Pause entfällt. Vorhandene Tätigkeiten werden wieder sichtbar. Der Grund gilt nur für die automatischen Lücken."
+    };
+    alert.setMessageText(&ns(if book { "Als Arbeit ohne Mac erfassen" } else { "Pause entfernen?" }));
+    alert.setInformativeText(&ns(&format!(
+        "{} · {} – {} Uhr ({})\n{detail} Angerechnet wird nur die Zeit im Arbeitszeitrahmen.",
+        fmt_date_long(date), fmt_clock(sp.from), fmt_clock(sp.to), fmt_dur(shown_len(sp.from, sp.to))
+    )));
+    alert.addButtonWithTitle(&ns(action));
+    alert.addButtonWithTitle(&ns("Abbrechen")).setKeyEquivalent(&ns("\u{1b}"));
+    alert.setAccessoryView(Some(&row));
+    alert.layout();
+    alert.window().setInitialFirstResponder(Some(&reason));
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        if response == NSAlertFirstButtonReturn {
+            let activity = popup_activity(&reason);
+            let change = if book { PauseChange::Book(activity) } else { PauseChange::Remove(activity) };
+            if let Err(e) = save(date, Edit::Pause(pause.clone(), change), true) {
+                report(date, e, true);
+            }
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
+}
+
+/// Beide Ansichten verwenden denselben Dialog. Eingaben nach einem Fehler beibehalten.
+fn show_break_dialog(date: NaiveDate, span: Span, original: Option<Pause>, activity: Activity, error: Option<&str>) {
     let window = ui().window;
     if window.attachedSheet().is_some() {
         return;
@@ -3747,13 +3899,19 @@ fn show_break_dialog(date: NaiveDate, span: Span, original: Option<Span>, error:
         stack.addArrangedSubview(&problem);
     }
     stack.addArrangedSubview(&row);
+    let reason = original.as_ref().filter(|p| !p.automatic.is_empty()).map(|_| activity_popup(activity));
+    if let Some(popup) = &reason {
+        stack.addArrangedSubview(&reason_row(popup));
+    }
     stack.setFrameSize(stack.fittingSize());
     let alert = NSAlert::new(mtm());
     alert.setMessageText(&ns(if original.is_some() { "Pause ändern" } else { "Pause eintragen" }));
-    alert.setInformativeText(&ns(&format!(
-        "{} · mindestens {} Min.\nWährend der Pause ruht die Arbeit. Beim Entfernen gilt wieder die ursprüngliche Tätigkeit.",
-        fmt_date_long(date), min / 60
-    )));
+    let detail = if reason.is_some() {
+        "Frei werdende Teile der automatischen Pause werden mit dem gewählten Grund als Arbeit ohne Mac erfasst."
+    } else {
+        "Während der Pause ruht die Arbeit. Beim Entfernen gilt wieder die ursprüngliche Tätigkeit."
+    };
+    alert.setInformativeText(&ns(&format!("{} · mindestens {} Min.\n{detail}", fmt_date_long(date), min / 60)));
     alert.addButtonWithTitle(&ns(if original.is_some() { "Übernehmen" } else { "Hinzufügen" }));
     alert.addButtonWithTitle(&ns("Abbrechen")).setKeyEquivalent(&ns("\u{1b}"));
     alert.setAccessoryView(Some(&stack));
@@ -3764,13 +3922,22 @@ fn show_break_dialog(date: NaiveDate, span: Span, original: Option<Span>, error:
             return;
         }
         let (Some(f), Some(t)) = (picker_secs(&from), picker_secs(&to)) else { return };
-        if original.is_some_and(|sp| sp.from / 60 == f / 60 && sp.to / 60 == t / 60) {
-            return;
-        }
-        let edit = original.map_or(Edit::AddBreak(f, t), |old| Edit::ChangeBreak(old, f, t));
+        let activity = reason.as_deref().map(popup_activity).unwrap_or(Activity::Other);
+        let edit = if let Some(p) = original.as_ref() {
+            let new = p.edited_span(f, t, min);
+            if new == p.span {
+                return;
+            }
+            Edit::Pause(p.clone(), PauseChange::Move(new, activity))
+        } else {
+            Edit::AddBreak(f, t)
+        };
         match save(date, edit, true) {
-            Err(NotSaved::Refused(_, text)) => {
-                let block = RcBlock::new(move |_timer| show_break_dialog(date, Span::new(f, t), original, Some(&text)));
+            Err(NotSaved::Refused(Some(Input::Break), text)) => {
+                let original = original.clone();
+                let block = RcBlock::new(move |_timer| {
+                    show_break_dialog(date, Span::new(f, t), original.clone(), activity, Some(&text))
+                });
                 unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.0, false, &block) };
             }
             Err(e) => report(date, e, true),
@@ -4860,7 +5027,7 @@ pub fn show(status: Status, embed: Embed) {
         Some(week_set_absence),
         Some(confirm_clear_day),
         Some(week_set_counting),
-        Some(week_break),
+        Some(edit_pause),
     );
     week_view::set_open_day(Some(open_day));
     week_view::set_selection(Some(week_view::Selection { get: selected_day, set: select_day }));
@@ -4963,7 +5130,7 @@ pub fn run(screenshot: Option<PathBuf>, week: bool) -> Result<(), String> {
             Some(week_set_absence),
             Some(confirm_clear_day),
             Some(week_set_counting),
-            Some(week_break),
+            Some(edit_pause),
         );
         week_view::set_open_day(Some(open_day));
     }
@@ -5086,7 +5253,8 @@ mod tests {
             assert!(check(&d, Edit::AddBreak(start, end)).is_some());
         }
         let old = Span::new(hm(12, 0), hm(12, 30));
-        assert_eq!(check(&d, Edit::ChangeBreak(old, hm(12, 15), hm(12, 45))), None);
+        let change = PauseChange::Move(Span::new(hm(12, 15), hm(12, 45)), Activity::Other);
+        assert_eq!(check(&d, Edit::Pause(d.pause_entries(&s).remove(0), change)), None);
         assert_eq!(check(&d, Edit::AddBreak(hm(6, 15), hm(6, 30))), None);
         assert_eq!(work_span(old.from, old.to, &[old], hm(1, 0)), Ok(old));
         assert!(work_span(old.from, old.to, &[], hm(1, 0)).is_err());
@@ -5302,6 +5470,210 @@ mod tests {
         super::refusal(d, edit, settings, now, false)
     }
 
+    fn locked_lunch() -> Day {
+        let mut day = Day::new(date(16));
+        day.add_period(hm(8, 0), hm(12, 0));
+        day.add_period(hm(13, 0), hm(17, 0));
+        day
+    }
+
+    fn change_lunch(day: &Day, change: PauseChange) -> Day {
+        let s = Settings::default();
+        let now = at_time(17, 9, 0);
+        let pause = &day.pause_entries(&s)[0];
+        let result = revised_pause(day, pause, change, &s, now, false).unwrap();
+        assert_eq!(day.periods, result.periods);
+        let (before, after) = (Corrections::of(day), Corrections::of(&result));
+        let mut copy = result.clone();
+        assert_eq!(Corrections::rewind(&mut copy, &after, &before), Rewind::Done);
+        assert_eq!(&copy, day);
+        assert_eq!(Corrections::rewind(&mut copy, &before, &after), Rewind::Done);
+        assert_eq!(copy, result);
+        let md = store::export_markdown(std::slice::from_ref(&copy), copy.date, copy.date, now, &s);
+        let imported = store::check_import(store::parse_file(&md), now);
+        assert!(imported.skipped.is_empty(), "{:?}", imported.skipped);
+        assert_eq!(imported.days, [copy]);
+        result
+    }
+
+    #[test]
+    fn consistency_automatic_pause_remove_with_reason_and_restore() {
+        let s = Settings::default();
+        let mut d = locked_lunch();
+        d.periods[0].to += 37;
+        d.periods[1].from += 12;
+        let gap = Span::new(hm(12, 0) + 37, hm(13, 0) + 12);
+        let p = &d.pause_entries(&s)[0];
+        assert_eq!(p.origin(), "Automatisch");
+        assert_eq!(p.edited_span(hm(12, 0), hm(13, 0), 900), gap);
+        for activity in Activity::ALL {
+            let mut fixed = change_lunch(&d, PauseChange::Remove(activity));
+            assert!(fixed.pauses(&s).is_empty());
+            assert_eq!(fixed.work[0].span(), gap);
+            assert_eq!(fixed.work[0].note, activity.note());
+            assert_eq!(fixed.record(&s).unwrap().shown_work_secs, hm(9, 0));
+            fixed.cut_work(gap.from, gap.to);
+            assert_eq!(fixed, d);
+        }
+    }
+
+    #[test]
+    fn consistency_automatic_pause_shortened_extended_and_moved() {
+        let s = Settings::default();
+        let d = locked_lunch();
+        let wanted = Span::new(hm(12, 15), hm(12, 45));
+        let shortened = change_lunch(&d, PauseChange::Move(wanted, Activity::Call));
+        assert_eq!(shortened.pauses(&s), [wanted]);
+        assert_eq!(shortened.work.len(), 2);
+        assert_eq!(shortened.work[0].span(), Span::new(hm(12, 0), hm(12, 15)));
+        assert_eq!(shortened.work[1].span(), Span::new(hm(12, 45), hm(13, 0)));
+        assert!(shortened.work.iter().all(|w| w.note == "Telefonat"));
+        assert_eq!(shortened.record(&s).unwrap().shown_work_secs, hm(8, 30));
+        for (f, t) in [(hm(11, 45), hm(13, 15)), (hm(12, 30), hm(13, 30)),
+                       (hm(11, 30), hm(12, 30)), (hm(10, 0), hm(10, 30)),
+                       (hm(14, 15), hm(15, 15)), (hm(12, 5), hm(12, 55))] {
+            let new = Span::new(f, t);
+            let fixed = change_lunch(&d, PauseChange::Move(new, Activity::Meeting));
+            assert_eq!(fixed.pauses(&s), [new]);
+            assert_eq!(fixed.record(&s).unwrap().work_secs, hm(9, 0) - new.len());
+            assert!(fixed.work.iter().all(|w| w.to <= f || w.from >= t));
+            let removed = change_lunch(&fixed, PauseChange::Remove(Activity::Other));
+            assert!(removed.pauses(&s).is_empty());
+            assert_eq!(removed.record(&s).unwrap().work_secs, hm(9, 0));
+        }
+    }
+
+    #[test]
+    fn consistency_mixed_pause_restores_covered_activity_without_relabelling_it() {
+        let s = Settings::default();
+        let mut d = Day::new(date(16));
+        d.add_period(hm(8, 0), hm(10, 0));
+        d.add_work(hm(10, 0), hm(12, 0), "Meeting");
+        d.add_period(hm(13, 0), hm(17, 0));
+        d.add_break(hm(11, 45), hm(12, 0));
+        d.add_break(hm(13, 0), hm(13, 15));
+        let entries = d.pause_entries(&s);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].origin(), "Kombiniert");
+        assert_eq!(entries[0].automatic, [Span::new(hm(12, 0), hm(13, 0))]);
+        let result = change_lunch(&d, PauseChange::Remove(Activity::Call));
+        assert!(result.breaks.is_empty());
+        assert_eq!(result.work[0], d.work[0]);
+        assert_eq!(result.work[1].span(), entries[0].automatic[0]);
+        let new = Span::new(hm(12, 15), hm(12, 45));
+        let moved = change_lunch(&d, PauseChange::Move(new, Activity::Call));
+        assert_eq!(moved.pauses(&s), [new]);
+        assert_eq!(moved.work[0], d.work[0]);
+        let booked = change_lunch(&d, PauseChange::Book(Activity::Networking));
+        assert_eq!(booked.work[1].span(), entries[0].span);
+        assert_eq!(booked.work[1].note, "Networking");
+    }
+
+    #[test]
+    fn consistency_automatic_pause_guards_and_frame() {
+        let s = Settings::default();
+        let mut d = locked_lunch();
+        let p = d.pause_entries(&s).remove(0);
+        let now = at_time(16, 17, 0);
+        d.add_break(hm(14, 0), hm(14, 30));
+        for (from, to) in [(hm(7, 0), hm(8, 30)), (hm(13, 45), hm(14, 15)),
+                           (hm(10, 0), hm(10, 14)), (hm(16, 45), hm(17, 5))] {
+            let change = PauseChange::Move(Span::new(from, to), Activity::Other);
+            assert!(revised_pause(&d, &p, change, &s, now, false).is_err());
+        }
+        let remove = PauseChange::Remove(Activity::Other);
+        d.add_work(hm(12, 0), hm(12, 15), "Telefonat");
+        assert!(revised_pause(&d, &p, remove, &s, now, false).is_err());
+        let mut early = Day::new(date(16));
+        early.add_period(hm(6, 0), hm(6, 30));
+        early.add_period(hm(7, 15), hm(9, 0));
+        let fixed = change_lunch(&early, remove);
+        assert_eq!(fixed.work[0].span(), Span::new(hm(6, 30), hm(7, 15)));
+        assert_eq!(fixed.record(&s).unwrap().work_secs, hm(2, 0));
+        assert_eq!(fixed.actual_spans(&s), [Span::new(hm(6, 0), hm(9, 0))]);
+    }
+
+    #[test]
+    fn consistency_pause_conflicts_do_not_rewind_half_an_edit() {
+        let d = locked_lunch();
+        let change = PauseChange::Move(Span::new(hm(14, 0), hm(14, 30)), Activity::Call);
+        let mut moved = change_lunch(&d, change);
+        let (before, after) = (Corrections::of(&d), Corrections::of(&moved));
+        moved.add_work(hm(12, 0), hm(13, 0), "Meeting");
+        let external = moved.clone();
+        let rewind = Corrections::rewind(&mut moved, &after, &before);
+        assert!(matches!(rewind, Rewind::Refused(_)));
+        assert_eq!(moved, external);
+    }
+
+    #[test]
+    fn consistency_automatic_pause_windows_with_seconds() {
+        let s = Settings::default();
+        for sec in [0, 1, 37, 59] {
+            let mut d = locked_lunch();
+            d.periods[0].to += sec;
+            d.periods[1].from += 59 - sec;
+            let old = &d.pause_entries(&s)[0];
+            for from in (hm(9, 0)..=hm(15, 0)).step_by(300) {
+                for minutes in [15, 20, 45, 70] {
+                    let span = old.edited_span(from, from + minutes * 60, s.rules(d.date).min_pause);
+                    let change = PauseChange::Move(span, Activity::Call);
+                    let result = revised_pause(&d, old, change, &s, at_time(17, 8, 0), false);
+                    let fixed = result.unwrap_or_else(|e| panic!("{sec} {from} {minutes}: {e}"));
+                    assert_eq!(fixed.periods, d.periods);
+                    assert_eq!(fixed.pauses(&s), [span]);
+                    assert_eq!(fixed.record(&s).unwrap().shown_pause_secs, minutes * 60);
+                    assert_eq!(fixed.record(&s).unwrap().shown_work_secs, hm(9, 0) - minutes * 60);
+                    assert!(!fixed.work.iter().any(|w| d.periods.iter().any(|p| p.from < w.to && w.from < p.to)));
+                    assert_eq!(inconsistency(&fixed), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consistency_pause_and_ongoing_meeting_survive_sqlite_and_history() {
+        use crate::tracker::Tracker;
+        let dir = std::env::temp_dir().join(format!("tagwerk-pause-{}-{}", std::process::id(), now().and_utc().timestamp_micros()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut menu = store::Db::open_in(&dir).unwrap();
+        let mut ui = store::Db::open_in(&dir).unwrap();
+        let s = Settings::default();
+        let now = at_time(16, 15, 0);
+        let mut d = locked_lunch();
+        d.periods[1].to = hm(14, 0);
+        let mut tracker = Tracker::new(vec![d.clone()], s.clone());
+        tracker.go_away(at_time(16, 14, 0), Activity::Meeting);
+        tracker.save(&mut menu, now).unwrap();
+        let live = Some(tracker.status(now));
+        let original = ui.load().unwrap().remove(0);
+        let before = Corrections { live, ..Corrections::of(&original) };
+        let pause = &original.pause_entries(&s)[0];
+        let change = PauseChange::Move(Span::new(hm(12, 15), hm(12, 45)), Activity::Call);
+        ui.edit_day(d.date, now, |day| *day = revised_pause(day, pause, change, &s, now, true).unwrap()).unwrap();
+        let after = Corrections { live, ..Corrections::of(&ui.load().unwrap()[0]) };
+        tracker.replace_days(menu.load().unwrap(), s.clone(), now);
+        let mut interim = Vec::new();
+        for minute in 1..=6 {
+            let later = at_time(16, 15, minute);
+            tracker.save(&mut menu, later).unwrap();
+            let redo = minute % 2 == 0;
+            let (done, target) = if redo { (&before, &after) } else { (&after, &before) };
+            ui.edit_day(d.date, later, |day| {
+                let r = Corrections::apply_history(day, done, target, live, redo, &mut interim);
+                assert_eq!(r, (Rewind::Done, None));
+            }).unwrap();
+            let loaded = menu.load().unwrap();
+            assert_eq!(loaded[0].periods, d.periods);
+            assert_eq!(loaded[0].record(&s).unwrap().shown_pause_secs, if redo { 1800 } else { 3600 });
+            assert_eq!(loaded[0].work.last().unwrap().to, secs_of(later.time()));
+            tracker.replace_days(loaded, s.clone(), later);
+            assert_eq!(Some(tracker.status(later)), live);
+        }
+        drop((menu, ui));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn consistency_pause_cannot_cross_an_existing_boundary() {
         let s = Settings::default();
@@ -5315,7 +5687,8 @@ mod tests {
             assert!(check(&d, Edit::AddBreak(bound - 900, bound + 900)).is_some());
             let old = Span::new(hm(12, 0), hm(12, 30));
             d.add_break(old.from, old.to);
-            assert!(check(&d, Edit::ChangeBreak(old, bound - 900, bound + 900)).is_some());
+            let change = PauseChange::Move(Span::new(bound - 900, bound + 900), Activity::Other);
+            assert!(check(&d, Edit::Pause(d.pause_entries(&s).remove(0), change)).is_some());
         }
     }
 
@@ -5749,7 +6122,11 @@ mod tests {
         for edit in [
             Edit::SetStart(None),
             Edit::SetEnd(None),
-            Edit::RemoveBreak(0),
+            Edit::Pause(Pause {
+                span: Span::new(hm(12, 0), hm(12, 30)),
+                automatic: vec![],
+                manual: vec![Break { from: hm(12, 0), to: hm(12, 30) }],
+            }, PauseChange::Remove(Activity::Other)),
             Edit::AddWork(16 * 3600, 17 * 3600, String::new()),
             Edit::SetCounting(true),
             Edit::ClearDay,

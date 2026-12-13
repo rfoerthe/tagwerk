@@ -576,6 +576,16 @@ def scenarios():
         return h * H + m * M
 
     return {
+        # Dieselbe Mittagssperre in drei Bearbeitungszuständen. Die Sollzeiten
+        # sind bewusst unabhängig von der Berechnung des Generators.
+        "automatic_pause": Day([(t(8), t(12) + 37), (t(13) + 12, t(17))],
+                               expected=[(t(8), t(12) + 37), (t(13) + 12, t(17))]),
+        "mixed_pause": Day([(t(8), t(10)), (t(13), t(17))], [(t(10), t(12), "Meeting")],
+                           breaks=[(t(11, 45), t(12))],
+                           expected=[(t(8), t(11, 45)), (t(13), t(17))]),
+        "shortened_pause": Day([(t(8), t(12)), (t(13), t(17))],
+                               [(t(12), t(12, 15), "Telefonat"), (t(12, 45), t(13), "Telefonat")],
+                               expected=[(t(8), t(12, 15)), (t(12, 45), t(17))]),
         "manual": Day([], start=t(8), end=t(16, 30), breaks=[(t(12), t(12, 30))],
                       expected=[(t(8), t(12)), (t(12, 30), t(16, 30))]),
         "early_meeting": Day([], [(t(6), t(9), "Meeting")], start=t(6), end=t(14, 45),

@@ -55,6 +55,39 @@ pub struct Break {
     pub to: i64,
 }
 
+/// Eine sichtbare Pause kann aus Sperrzeiten und manuellen Einträgen bestehen.
+/// Die Originalteile bleiben bis zum Speichern für den Abgleich erhalten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub span: Span,
+    pub automatic: Vec<Span>,
+    pub manual: Vec<Break>,
+}
+
+impl Pause {
+    pub fn origin(&self) -> &'static str {
+        if self.automatic.is_empty() {
+            "Manuell"
+        } else if self.manual.is_empty() {
+            "Automatisch"
+        } else {
+            "Kombiniert"
+        }
+    }
+
+    /// Unveränderte Felder behalten die Sekunden der erfassten Sperre.
+    pub fn edited_span(&self, from: i64, to: i64, min: i64) -> Span {
+        let keep = |at, old| if at / 60 == old / 60 { old } else { at };
+        let mut sp = Span::new(keep(from, self.span.from), keep(to, self.span.to));
+        // 12:00:37 bis zum gewählten 12:15 ergibt sonst nur 14:23 Minuten.
+        // Bei genau der Mindestdauer die Sekunden am geänderten Ende mitnehmen.
+        if sp != self.span && sp.len() < min && shown_len(from, to) == min && sp.from == self.span.from {
+            sp.to = sp.from + min;
+        }
+        sp
+    }
+}
+
 /// Nachgetragene Arbeit ohne Mac (z. B. Telefonat oder Meeting bei gesperrtem Mac).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkBlock {
@@ -724,6 +757,57 @@ impl Day {
     /// Die Pausensumme in record verwendet weiterhin nur angerechnete Abschnitte.
     pub fn pauses(&self, s: &Settings) -> Vec<Span> {
         self.unclipped_spans(s).windows(2).map(|w| Span::new(w[0].to, w[1].from)).collect()
+    }
+
+    /// Eine Zeile pro tatsächlich sichtbarer Lücke. Auch nicht mehr wirksame
+    /// manuelle Einträge (z. B. nach einer Grenzänderung) bleiben entfernbar.
+    pub fn pause_entries(&self, s: &Settings) -> Vec<Pause> {
+        if self.breaks.is_empty() {
+            return self.pauses(s).into_iter().map(|span| Pause {
+                span, automatic: vec![span], manual: vec![],
+            }).collect();
+        }
+        let mut entries = Vec::new();
+        let mut manual = self.breaks.clone();
+        let mut base = self.clone();
+        base.breaks.clear();
+        let automatic = base.pauses(s);
+        for span in self.pauses(s) {
+            let mut parts = Vec::new();
+            manual.retain(|b| {
+                let overlaps = b.from < span.to && span.from < b.to;
+                if overlaps {
+                    parts.push(*b);
+                }
+                !overlaps
+            });
+            entries.push(Pause {
+                span,
+                automatic: clip(automatic.clone(), span.from, span.to),
+                manual: parts,
+            });
+        }
+        entries.extend(manual.into_iter().map(|b| Pause {
+            span: Span::new(b.from, b.to),
+            automatic: Vec::new(),
+            manual: vec![b],
+        }));
+        entries.sort_by_key(|p| p.span.from);
+        entries
+    }
+
+    /// Manuelle Überlagerungen aufheben und nur die freigewordenen Teile
+    /// automatischer Lücken als Arbeit ohne Mac nachtragen. Bestehende
+    /// Tätigkeiten unter einer manuellen Pause bleiben dabei unverändert.
+    pub fn release_pause(&mut self, pause: &Pause, keep: Option<Span>, activity: Activity) {
+        self.breaks.retain(|b| !pause.manual.contains(b));
+        let mut gaps = pause.automatic.clone();
+        if let Some(span) = keep {
+            gaps = subtract(gaps, span);
+        }
+        for gap in gaps {
+            self.add_work(gap.from, gap.to, activity.note());
+        }
     }
 
     /// Sichtbarer Ausschnitt einer Tätigkeit im dargestellten Arbeitsabschnitt.

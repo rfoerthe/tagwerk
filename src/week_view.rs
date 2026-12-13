@@ -29,7 +29,7 @@
 //! Arbeitsbeginn und Feierabend tragen eine türkise Linie, manuell festgelegte kräftiger
 //! und mit einem Punkt.
 
-use crate::day::{fmt_clock, secs_of, Absence, AbsenceKind, Activity, Day, FreeDay, Span, DAY_END};
+use crate::day::{fmt_clock, secs_of, Absence, AbsenceKind, Activity, Day, FreeDay, Pause, Span, DAY_END};
 use crate::palette;
 use crate::records;
 use crate::rules::{self, Settings, Warning, WorkRules};
@@ -109,6 +109,7 @@ struct Column {
     manual: Vec<Manual>,
     /// Pausen zwischen den Abschnitten (anklickbar).
     gaps: Vec<Span>,
+    pauses: Vec<Pause>,
     /// Abwesenheit: kurz für den Tageskopf (`½ Urlaub`) und ausgeschrieben.
     absence: Option<(String, String)>,
     /// Arbeitstag ohne Arbeitszeit und ohne Abwesenheit, der trotzdem sein Soll zählt
@@ -122,6 +123,10 @@ struct Column {
 }
 
 impl Column {
+    fn pause_origin(&self, gap: Span) -> &'static str {
+        self.pauses.iter().find(|p| p.span == gap).map_or("Automatisch", Pause::origin)
+    }
+
     fn has_work(&self) -> bool {
         self.blocks.iter().any(|b| b.kind == Kind::Work && b.to > b.from)
     }
@@ -265,6 +270,7 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
             warnings: Vec::new(),
             manual: Vec::new(),
             gaps: Vec::new(),
+            pauses: Vec::new(),
             absence: None,
             missing: missing.then(|| s.daily_target(date)),
             locked: false,
@@ -345,7 +351,7 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
     let locked = day.locks_entries();
     Column {
         date, blocks, work_secs: rec.shown_work_secs, pause_secs: rec.shown_pause_secs,
-        warnings, manual, gaps, absence, missing, locked, edges,
+        warnings, manual, gaps, pauses: day.pause_entries(s), absence, missing, locked, edges,
     }
 }
 
@@ -854,12 +860,13 @@ struct Context {
 /// Schlüssel in den Benutzereinstellungen: alle 24 Stunden zeigen.
 const FULL_FRAME_KEY: &str = "TagwerkWeekFullFrame";
 
-/// Pause im Arbeitsblock vorschlagen oder eine manuell eingetragene Pause entfernen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Die gleichen Aktionen stehen im Inspektor zur Verfügung.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BreakAction {
     Add(Span),
-    Edit(Span),
-    Remove(Span),
+    Edit(Pause),
+    Remove(Pause),
+    Book(Pause),
 }
 
 pub type EditBreak = fn(NaiveDate, BreakAction);
@@ -994,6 +1001,16 @@ define_class!(
         fn add_work_here(&self, _sender: Option<&NSMenuItem>) {
             if let Some(Context { date, preset: Some(preset), .. }) = PENDING.with(|p| p.borrow_mut().take()) {
                 show_add_work(date, preset, None);
+            }
+        }
+
+        #[unsafe(method(bookPause:))]
+        fn book_pause(&self, _sender: Option<&NSMenuItem>) {
+            let pending = PENDING.with(|p| p.borrow_mut().take());
+            if let (Some(Context { date, pause: Some(BreakAction::Edit(pause)), .. }), Some(f)) =
+                (pending, EDIT_BREAK.with(|c| c.get()))
+            {
+                f(date, BreakAction::Book(pause));
             }
         }
 
@@ -2061,13 +2078,11 @@ fn break_action(day: &Day, col: &Column, at: i64, snap: &Snapshot) -> Option<Bre
     if col.locked {
         return None;
     }
-    if let Some(b) = day.breaks.iter().find(|b| (b.from..b.to).contains(&at)) {
-        let span = Span::new(b.from, b.to);
-        return Some(if day.uncounted() || day.date > snap.now.date() {
-            BreakAction::Remove(span)
-        } else {
-            BreakAction::Edit(span)
-        });
+    if let Some(pause) = col.pauses.iter().find(|p| (p.span.from..p.span.to).contains(&at)) {
+        if day.uncounted() || day.date > snap.now.date() {
+            return pause.automatic.is_empty().then(|| BreakAction::Remove(pause.clone()));
+        }
+        return Some(BreakAction::Edit(pause.clone()));
     }
     let block = day.unclipped_spans(&snap.settings).into_iter().find(|b| (b.from..b.to).contains(&at))?;
     let window = day.break_windows(&snap.settings, snap.now, snap.running).into_iter()
@@ -2176,17 +2191,24 @@ fn context_entries(ctx: &Context, can_open: bool) -> Vec<(String, Option<Sel>)> 
     if let Some((_, text)) = &ctx.time {
         out.push((format!("Uhrzeit {text} kopieren"), Some(sel!(copyTime:))));
     }
-    if ctx.preset.is_some() {
+    if ctx.preset.is_some() && !matches!(ctx.pause, Some(BreakAction::Edit(_))) {
         out.push(("Arbeit ohne Mac eintragen …".to_string(), Some(sel!(addWorkHere:))));
     }
-    if let Some(action) = ctx.pause {
+    if let Some(action) = &ctx.pause {
         match action {
             BreakAction::Add(_) => out.push(("Pause eintragen …".into(), Some(sel!(editBreak:)))),
-            BreakAction::Edit(sp) => {
+            BreakAction::Edit(p) => {
+                if !out.is_empty() {
+                    out.push((String::new(), None));
+                }
+                out.push((format!("{} · {}", p.origin(), fmt_span(p.span)), None));
                 out.push(("Pause ändern …".into(), Some(sel!(editBreak:))));
-                out.push((format!("Pause {} entfernen", fmt_span(sp)), Some(sel!(removePause:))));
+                let remove = if p.automatic.is_empty() { "Pause entfernen" } else { "Pause entfernen …" };
+                out.push((remove.into(), Some(sel!(removePause:))));
+                out.push(("Als Arbeit ohne Mac erfassen …".into(), Some(sel!(bookPause:))));
             }
-            BreakAction::Remove(sp) => out.push((format!("Pause {} entfernen", fmt_span(sp)), Some(sel!(editBreak:)))),
+            BreakAction::Remove(p) => out.push((format!("Pause {} entfernen", fmt_span(p.span)), Some(sel!(editBreak:)))),
+            BreakAction::Book(_) => {}
         }
     }
     if ctx.counting.is_some() {
@@ -2444,7 +2466,7 @@ fn ax_items(cols: &[Column]) -> Vec<(usize, AxPart, String)> {
             parts.push((sp, text));
         }
         for g in &c.gaps {
-            parts.push((*g, format!("Pause {}, {}", range(*g), spoken_dur(records::shown_len(g.from, g.to)))));
+            parts.push((*g, format!("Pause {}, {}, {}", range(*g), spoken_dur(records::shown_len(g.from, g.to)), c.pause_origin(*g))));
         }
         for m in &c.manual {
             let what = if m.note.is_empty() { "Arbeit ohne Mac".to_string() } else { format!("Arbeit ohne Mac, {}", m.note) };
@@ -3309,9 +3331,10 @@ fn update_tooltips(view: &WeekView) {
         if editable() {
             for (i, gap, r) in gap_rects(&geo, &d).into_iter().filter(|(i, ..)| !d.cols[*i].locked) {
                 let text = format!(
-                    "{}\nPause {}\nKlick: als Arbeit ohne Mac eintragen (z. B. Telefonat oder Meeting)",
+                    "{}\nPause {} · {}\nKlick für Arbeit ohne Mac, Rechtsklick zum Ändern oder Entfernen.",
                     fmt_day(d.cols[i].date),
-                    fmt_span(gap)
+                    fmt_span(gap),
+                    d.cols[i].pause_origin(gap)
                 );
                 out.push((r, text));
             }
@@ -3926,12 +3949,12 @@ mod tests {
         assert_eq!(action(&day, h(12, 58), &s), Some(BreakAction::Add(Span::new(h(12, 30), h(13, 0)))));
         assert_eq!(action(&day, h(13, 1), &s), None);
         day.add_break(h(9, 0), h(9, 15));
-        assert_eq!(action(&day, h(9, 5), &s), Some(BreakAction::Edit(Span::new(h(9, 0), h(9, 15)))));
+        assert_eq!(action(&day, h(9, 5), &s), Some(BreakAction::Edit(day.pause_entries(&s.settings).remove(0))));
         s.settings.work[0].rules.min_pause = h(0, 45);
         assert_eq!(action(&day, h(12, 58), &s), Some(BreakAction::Add(Span::new(h(12, 15), h(13, 0)))));
         day.free_day = Some(FreeDay::Uncounted);
         assert_eq!(action(&day, h(12, 15), &s), None);
-        assert_eq!(action(&day, h(9, 5), &s), Some(BreakAction::Remove(Span::new(h(9, 0), h(9, 15)))));
+        assert_eq!(action(&day, h(9, 5), &s), Some(BreakAction::Remove(day.pause_entries(&s.settings).remove(0))));
         day.free_day = None;
         s.now -= Duration::days(1);
         assert_eq!(action(&day, h(10, 0), &s), None);
@@ -3967,6 +3990,18 @@ mod tests {
         // Freier Bereich: eintragen.
         let free = Context { preset: Some(Span::new(h(12, 0), h(12, 30))), ..plain.clone() };
         assert_eq!(titles(&free, true), ["Di, 17.11.2026", "", "Tag bearbeiten", "Arbeit ohne Mac eintragen …"]);
+        // Eine automatisch erkannte Lücke bietet dieselben drei Aktionen wie der Inspektor.
+        let mut day = Day::new(d);
+        day.add_period(h(8, 0), h(12, 0));
+        day.add_period(h(12, 45), h(17, 0));
+        let s = snap(vec![day.clone()], d.and_hms_opt(18, 0, 0).unwrap(), false);
+        let col = column(&s.days, &s, d);
+        let pause = break_action(&day, &col, h(12, 30), &s);
+        let ctx = Context { pause, ..free.clone() };
+        assert_eq!(titles(&ctx, false), [
+            "Di, 17.11.2026", "", "Automatisch · 12:00 – 12:45 Uhr (45 Min.)",
+            "Pause ändern …", "Pause entfernen …", "Als Arbeit ohne Mac erfassen …",
+        ]);
         // Arbeit ohne Mac: mit Zeitraum, löschen.
         let work = Context { work: Some((Span::new(h(14, 0), h(14, 45)), "Meeting".to_string())), ..plain.clone() };
         assert_eq!(
@@ -4405,7 +4440,7 @@ mod tests {
             [
                 "Dienstag, 17. November: Arbeitszeit 8 Std. 15 Min., Pausen 45 Min.",
                 "Arbeit 08:00 bis 12:00 Uhr, 4 Std.",
-                "Pause 12:00 bis 12:45 Uhr, 45 Min.",
+                "Pause 12:00 bis 12:45 Uhr, 45 Min., Automatisch",
                 "Arbeit 12:45 bis 17:00 Uhr, 4 Std. 15 Min.",
                 "Arbeit ohne Mac, Meeting: 15:00 bis 17:00 Uhr",
             ]
