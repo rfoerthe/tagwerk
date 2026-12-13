@@ -185,7 +185,7 @@ fn export(from: Option<String>, to: Option<String>, format: Option<String>, outp
             }
             eprintln!(
                 "{} Tag(e) vom {} bis {} nach {path} exportiert.",
-                days.iter().filter(|d| d.date >= from).count(),
+                days.iter().filter(|d| (from..=to).contains(&d.date) && d.record(&settings).is_some()).count(),
                 store::fmt_date_short(from),
                 store::fmt_date_short(to)
             );

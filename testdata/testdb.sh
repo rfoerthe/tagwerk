@@ -4,16 +4,15 @@
 #
 #   testdata/testdb.sh             Testdaten erzeugen und target/testdata/tagwerk.db
 #                                  neu bauen
+#   testdata/testdb.sh --check     vorhandene Testdaten samt Export erneut prüfen
 #   testdata/testdb.sh --install   zusätzlich die zentrale Datenbank durch die
 #                                  Testdatenbank ersetzen (vorher wird sie gesichert)
 #   testdata/testdb.sh --restore   die zuletzt gesicherte zentrale Datenbank zurückholen
 #
-# Die Testdaten reichen immer bis gestern (18 volle Monate plus der laufende Monat, siehe
-# generate_testdata.py) und werden bei jedem Aufruf neu erzeugt – samt Markdown-Quelle
-# target/testdata/testdaten.md. Nichts davon liegt im Repository. Sie enthalten Arbeit
-# ohne Mac und Regelverstöße, darunter rund 10 % Tage mit mehr als 6 Std. ohne Pause, sowie
-# Feiertage, 30 Urlaubstage und 6 Tage Zeitausgleich im Jahr als Abwesenheiten, alle sechs
-# Monate einen Tag Sonderurlaub und 4–6 Std. Arbeit am Samstag der Woche davor.
+# 18 volle Monate plus laufender Monat bis gestern. Vor dem Austausch prüft
+# verify_testdata.py alle acht Tabellen, die Tageswerte und Hinweise im
+# CSV-Export sowie den Markdown-Reimport. --check prüft den vorhandenen Stand
+# in einer Kopie. Testdaten und Quelle liegen in target/testdata/.
 #
 # Laufende Tagwerk-Instanzen, die die zentrale Datenbank benutzen, werden vor dem
 # Austausch beendet und danach wieder gestartet (sofern sie als App-Bundle liefen).
@@ -28,12 +27,17 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
+if [[ $# -gt 1 ]]; then
+  echo "Bitte genau einen Modus wählen. Siehe --help." >&2
+  exit 2
+fi
 MODE="build"
 for arg in "$@"; do
   case "$arg" in
+    --check) MODE="check" ;;
     --install) MODE="install" ;;
     --restore) MODE="restore" ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# ---/p' "$0"; exit 0 ;;
     *) echo "Unbekannte Option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -47,9 +51,9 @@ BIN="$ROOT/target/debug/Tagwerk"
 DATA_DIR="${TAGWERK_DIR:-$HOME/Library/Application Support/Tagwerk}"
 CENTRAL_DB="$DATA_DIR/tagwerk.db"
 SAFE_DIR="$DATA_DIR/vor-testdaten"
-# Kennung der Testdatenbank ("TWKT"); Tagwerk selbst ändert die application_id nie.
+# Bestehende Testdatenkennung beibehalten, damit auch ältere Testdaten erkannt werden.
 TEST_MARK=1414990676
-# Datenbankschema, für das generate_testdata.py schreibt (src/store.rs, SCHEMA_VERSION)
+# Erwartetes Tagwerk-Datenbankschema (src/store.rs, SCHEMA_VERSION)
 SCHEMA_VERSION=3
 
 step() { printf '\n\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -79,35 +83,49 @@ is_test_db() {
 
 # ---------- Testdatenbank bauen ----------------------------------------------
 
-build_test_db() {
+build_test_db() (
   command -v python3 >/dev/null || fail "python3 wurde nicht gefunden."
   command -v cargo >/dev/null || fail "cargo (Rust) wurde nicht gefunden."
   step "Baue Tagwerk (Debug)"
-  (cd "$ROOT" && cargo build --quiet)
+  (cd "$ROOT" && cargo build --locked --quiet --target-dir "$ROOT/target")
   mkdir -p "$TEST_DIR"
-  step "Erzeuge Testdaten bis gestern"
-  python3 "$HERE/generate_testdata.py" > "$TEST_MD"
-  step "Baue $TEST_DB"
-  rm -f "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm"
-  # eigener, leerer Datenordner – nichts aus der zentralen Datenbank landet darin
-  local tmp
-  tmp="$(mktemp -d)"
-  TAGWERK_DIR="$tmp" "$BIN" --import "$TEST_MD"
-  local db="$tmp/tagwerk.db" version blocks
-  version="$(sqlite3 "$db" 'PRAGMA user_version')"
-  [[ "$version" == "$SCHEMA_VERSION" ]] \
-    || fail "Tagwerk hat Schema $version angelegt, die Testdaten sind für Schema $SCHEMA_VERSION – generate_testdata.py anpassen."
-  blocks="$(sqlite3 "$db" 'SELECT count(*) FROM work_blocks')"
-  [[ "$blocks" -gt 0 ]] || fail "Die Testdatenbank enthält keine Arbeit ohne Mac."
-  sqlite3 "$db" "PRAGMA application_id = $TEST_MARK;"
+
+  # Erst nach erfolgreichem Import, Export und Vergleich das vorige Paar ersetzen.
+  local tmp db
+  tmp="$(mktemp -d "$TEST_DIR/.build.XXXXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  local verify=(python3 -B "$HERE/verify_testdata.py" --bin "$BIN" --dir "$tmp")
+  if [[ "$MODE" == check ]]; then
+    [[ -f "$TEST_MD" && -f "$TEST_DB" ]] || fail "Zuerst testdata/testdb.sh ausführen."
+    is_test_db "$TEST_DB" || fail "Die Testdatenkennung fehlt."
+    [[ "$(sqlite3 "$TEST_DB" 'PRAGMA user_version')" == "$SCHEMA_VERSION" ]] \
+      || fail "Unerwartete Schemaversion der Testdatenbank."
+    step "Prüfe vorhandene Testdaten in einer Kopie"
+    "${verify[@]}" --check "$TEST_DIR"
+    db="$tmp/tagwerk.db"
+  else
+    step "Erzeuge und prüfe Testdaten bis gestern"
+    "${verify[@]}"
+    db="$tmp/tagwerk.db"
+    sqlite3 "$db" "PRAGMA application_id = $TEST_MARK;"
+  fi
+  [[ "$(sqlite3 "$db" 'PRAGMA user_version')" == "$SCHEMA_VERSION" ]] \
+    || fail "Unerwartetes Datenbankschema – Testdaten prüfen."
   seal "$db" || fail "Die Testdatenbank ist beschädigt."
-  cp "$db" "$TEST_DB"
-  rm -rf "$tmp"
-  echo "$(sqlite3 "$TEST_DB" 'SELECT count(DISTINCT date) FROM periods') Tage," \
-    "$(sqlite3 "$TEST_DB" 'SELECT count(DISTINCT date) FROM work_blocks') davon mit Arbeit ohne Mac" \
-    "($(sqlite3 "$TEST_DB" 'SELECT min(date) || " bis " || max(date) FROM periods'))," \
-    "$(sqlite3 "$TEST_DB" 'SELECT count(*) FROM absences') Abwesenheiten"
-}
+  is_test_db "$db" || fail "Die Testdatenkennung fehlt."
+  if [[ "$MODE" != check ]]; then
+    if [[ -f "$TEST_DB" ]] && lsof -t "$TEST_DB" >/dev/null 2>&1; then
+      fail "Die Testdatenbank ist geöffnet. Bitte vor dem Neubau schließen."
+    fi
+    # Keine alten WAL-Seiten an eine neue Datenbank anhängen.
+    if [[ -f "$TEST_DB-wal" || -f "$TEST_DB-shm" ]]; then
+      fail "Offene SQLite-Nebendateien in $TEST_DIR. Bitte die Testdatenbank sauber schließen."
+    fi
+    mv -f "$tmp/testdaten.md" "$TEST_MD"
+    mv -f "$db" "$TEST_DB"
+  fi
+  echo "$TEST_DB"
+)
 
 # ---------- Laufende Instanzen ----------------------------------------------
 
@@ -208,7 +226,7 @@ restore_central_db() {
 }
 
 case "$MODE" in
-  build)   build_test_db ;;
+  build|check) build_test_db ;;
   install) build_test_db; install_test_db ;;
   restore) restore_central_db ;;
 esac

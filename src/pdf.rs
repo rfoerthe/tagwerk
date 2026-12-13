@@ -126,9 +126,7 @@ fn compose(report: &Report, settings: &Settings, now: NaiveDateTime) -> Retained
             if !d.warnings.is_empty() {
                 date.push_str("  ⚠");
             }
-            // Ohne Arbeitszeit gibt es weder Beginn noch Ende – und einen Saldo nur mit Soll.
-            let worked = d.work > 0;
-            let clock = |t: i64| if worked { fmt_clock(t) } else { "–".to_string() };
+            let clock = |t: Option<i64>| t.map_or_else(|| "–".to_string(), fmt_clock);
             let balance = if d.has_balance() { rules::fmt_balance(d.balance()) } else { "–".to_string() };
             t.line(
                 &row([

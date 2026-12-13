@@ -77,6 +77,8 @@ reine Anzeige und lassen sich nicht anklicken. Lange Hinweise brechen um, damit 
   bis 6 Std. ohne Pause“), bei **9:45** und **10 Std.** Arbeit am Tag die an die
   Höchstarbeitszeit. Jede Schwelle wird einmal gemeldet, solange gearbeitet wird (auch
   ohne Mac); nach einer Pause von mindestens 15 Min. beginnt die Arbeit am Stück neu.
+  Für beide Erinnerungen gilt dieselbe tatsächliche Arbeitszeit wie für die Regelprüfung,
+  einschließlich der Arbeit außerhalb des Arbeitszeitrahmens.
   Beide Erinnerungen lassen sich in den [Einstellungen](#einstellungen) abschalten. Beim
   ersten Start fragt macOS, ob Tagwerk Mitteilungen senden darf; ändern lässt sich das
   unter Systemeinstellungen › Mitteilungen › Tagwerk. Nur in der installierten App.
@@ -137,9 +139,8 @@ reine Anzeige und lassen sich nicht anklicken. Lange Hinweise brechen um, damit 
   alles, wie es war, und eine Mitteilung sagt, warum. Nach dem Feierabend zeichnet Tagwerk
   weiter auf, zählt aber nichts mehr: Wer ihn mit „Feierabend aufheben“ zurücknimmt,
   bekommt die Zeit dazwischen zurück. Während „Arbeit unterbrechen“ endet der Tag mit der
-  Unterbrechung, nicht erst mit dem Klick. Vor Beginn des Arbeitszeitrahmens gibt es
-  keinen Feierabend – kurz nach Mitternacht ist der Abend davor gemeint, und der neue Tag
-  bliebe sonst gesperrt.
+  Unterbrechung. Auch vor 07:00 Uhr lässt sich ein Tag abschließen. Für die Anrechnung
+  gilt der Arbeitszeitrahmen des jeweiligen Tages.
 - **Arbeitszeit neben dem Symbol** – auf Wunsch steht die Arbeitszeit von heute (z. B.
   `6:12`) rechts neben dem Symbol in der Menüleiste; sonst zeigt sie der Tooltip.
 - **Globale Kurzbefehle** – auf Wunsch wirken ⌃⌥⌘P („Arbeit unterbrechen“ bzw. „Weiter
@@ -164,16 +165,65 @@ künftigen Tagen lässt sich nur eine Abwesenheit eintragen, heute nichts nach d
 Uhrzeit. Was nicht geht, sagt der Inspektor über dem betroffenen Feld; der Tag bleibt dann,
 wie er ist. Liegt ein neuer Eintrag vor dem bisher ersten erfassten Tag, fragt ein Dialog
 nach – alle Arbeitstage dazwischen zählten sonst unbemerkt mit ihrem Soll als Minus.
-**Arbeit ohne Mac** (Telefonat, Meeting … bei gesperrtem Mac) zählt als Arbeitszeit,
-mit einem Grund aus der Auswahlbox (Meeting, Telefonat, Networking, Sonstiges); eine
-manuelle Pause in dieser Zeit entfällt und umgekehrt. Genauso bei Arbeitsbeginn und
-Feierabend: Wer sie festlegt, kürzt Arbeit ohne Mac davor bzw. danach (der Inspektor weist
-darauf hin, ⌘Z nimmt es zurück); wer die Arbeit ohne Mac danach einträgt, lässt sie zählen. Bleibt dabei eine Lücke kürzer als
-die Mindestpause, zählt sie wie eine kurze Sperre mit. Aufeinanderfolgende Einträge bleiben
+
+**Tatsächliche Uhrzeit und Anrechnung** sind getrennt. Beginn und Feierabend lassen sich
+auch außerhalb des Arbeitszeitrahmens festlegen. Bei einem Rahmen von 07:00 bis 22:00 Uhr
+bleibt ein Beginn um 06:30 Uhr sichtbar. Bis 08:00 Uhr zählt dann eine Stunde. Bei einem
+Tag ohne automatische Aufzeichnung zählt innerhalb des Rahmens die Zeit zwischen manuell
+gesetztem Arbeitsbeginn und Feierabend abzüglich eingetragener Pausen. Auch mehrere
+Meetings lassen die Zeit dazwischen als Arbeitszeit stehen. Ist nur der Beginn gesetzt,
+reicht dieser Zeitraum bis zum Ende der letzten Tätigkeit. Ist nur der Feierabend gesetzt,
+beginnt er mit der ersten Tätigkeit. Frühere bzw. spätere Termine außerhalb der gesetzten
+Grenze zählen jeweils mit ihrer eigenen Dauer.
+
+Ein nachgetragenes Telefonat um 07:00 Uhr kann vor einem manuell festgelegten Beginn
+um 09:00 Uhr liegen. Menü, Tabelle und Export zeigen dann die erste Tätigkeit um 07:00 Uhr.
+Im Inspektor und in der Woche bleibt die Grenze von 09:00 Uhr bearbeitbar. Der Inspektor
+weist auf die frühere Tätigkeit hin. Entsprechendes gilt für Arbeit nach dem Feierabend.
+An vergangenen Tagen steht im Endfeld für Feierabend und Arbeit ohne Mac 00:00 für das
+Tagesende um 24:00 Uhr.
+
+**Pausen bearbeiten.** Der Inspektor zeigt die Uhrzeiten, die Dauer und die Herkunft
+jeder Pause. In der Wochenansicht erreichst du dieselben Aktionen per Rechtsklick.
+
+- **Automatisch** ist eine Lücke zwischen Arbeitsabschnitten, etwa bei gesperrtem Mac.
+  Wähle zum Entfernen das Minus im Inspektor oder „Pause entfernen …“ in der Woche.
+  Bestätige den Grund für die Arbeit ohne Mac. Die ursprünglichen Sperrzeiten bleiben
+  erhalten.
+- **Manuell** zeigt eine selbst eingetragene Pause. Das Minus entfernt den Eintrag
+  direkt. Eine darunterliegende Tätigkeit wird wieder sichtbar.
+- **Kombiniert** fasst manuelle und automatisch erkannte Teile einer zusammenhängenden
+  Pause zusammen. Beim Entfernen gilt der gewählte Grund nur für die automatischen
+  Lücken. Bereits erfasste Tätigkeiten bleiben erhalten.
+
+Über „Ändern …“ kannst du die Pause verkürzen, verlängern oder verschieben. Änderst du
+eine automatische Pause von 12:00–13:00 auf 12:15–12:45 Uhr, werden beide Viertelstunden
+am Rand mit dem gewählten Grund erfasst. Auch kürzere Randstücke werden exakt übernommen.
+Für die verbleibende Pause gilt die Mindestpause des Tages. Möchtest du der gesamten
+Pause eine neue Tätigkeit zuweisen, wähle „Arbeit ohne Mac …“ im Inspektor oder
+„Als Arbeit ohne Mac erfassen …“ in der Woche. Das ersetzt auch bisher verdeckte
+Tätigkeiten. Mit ⌘Z widerrufst du die gesamte Änderung in einem Schritt.
+
+**Arbeit ohne Mac** hat einen Grund aus der Auswahlbox (Meeting, Telefonat, Networking,
+Sonstiges). Wer Arbeit ohne Mac über eine Pause legt, kürzt die Pause. Wer umgekehrt
+eine Pause in ein Meeting einträgt, erhält den ursprünglichen Termin. Beim Verschieben
+oder Entfernen der Pause wird die entsprechende Zeit wieder als Meeting sichtbar.
+Das gilt für neu eingetragene Pausen. Bereits in älteren Versionen gelöschte Teile eines
+Termins lassen sich daraus nicht rekonstruieren.
+
+Ein neuer Arbeitsbeginn oder Feierabend kürzt Arbeit ohne Mac davor bzw. danach. Der
+Inspektor weist darauf hin, ⌘Z nimmt es zurück. Später eingetragene Arbeit ohne Mac
+bleibt erhalten. Das gilt auch für ein Telefonat in einem laufenden Meeting. Danach
+läuft das Meeting weiter. Verschiebst du den Arbeitsbeginn
+in den Termin, zählt dieser erst ab dem neuen Beginn. Während „Arbeit unterbrechen“ ist der
+Beginn der Unterbrechung der spätestmögliche Feierabend für heute.
+
+Aufeinanderfolgende Einträge bleiben
 eigene Abschnitte; ist die Lücke zur benachbarten Arbeitszeit (erfasst oder Arbeit ohne
 Mac) kürzer als die Mindestpause, wird sie dem neuen Abschnitt dazugerechnet (mit Hinweis).
 Ein Abschnitt dauert mindestens so lange wie in den Einstellungen festgelegt (Standard
-15 Min.). Tage mit Regelverstößen tragen ein Warnsymbol, manuell korrigierte Tage einen
+15 Min.). Wer eine vorhandene Pause vollständig als Arbeit ohne Mac erfasst, kann
+auch eine kürzere Dauer übernehmen. Tage mit Regelverstößen tragen ein Warnsymbol, manuell korrigierte Tage einen
 Stift – trifft beides zu, stehen beide Symbole nebeneinander. Vergangene Arbeitstage ganz
 ohne Eintrag stehen mit einem Fragezeichen in der Liste: 0:00 h Arbeitszeit und ihr Soll
 als Minus, bis Zeiten oder eine Abwesenheit nachgetragen sind.
@@ -222,8 +272,10 @@ auf. Tagwerk merkt sich das für alle Tage.
 - **Alle Einträge löschen** – ganz unten im Inspektor oder per Rechtsklick in der
   Wochenansicht leert „Alle Einträge löschen …“ einen Tag: die automatisch erfassten Zeiten ebenso wie Arbeitsbeginn, Feierabend, Pausen, Arbeit
   ohne Mac und Abwesenheit. Vorher fragt ein Dialog nach und nennt, was wegfällt; ⌘Z holt
-  den Tag vollständig zurück. Für heute läuft die automatische Erfassung danach ab dem
-  Löschen weiter. Der Befehl erscheint nur, wenn der Tag mehr als eine Abwesenheit hat –
+  den Tag vollständig zurück. An einem Arbeitstag läuft die automatische Erfassung ab dem
+  Löschen weiter. An einem freien Tag endet auch eine laufende Pause oder Arbeit ohne Mac.
+  Die Erfassung bleibt selbst nach einem Neustart aus, bis du „Heute erfassen“ wählst.
+  Der Befehl erscheint nur, wenn der Tag mehr als eine Abwesenheit hat –
   die allein entfernt „Abwesenheit → Keine“.
 
 - **Widerrufen und Wiederholen** (⌘Z, ⇧⌘Z, Menü „Bearbeiten“) – jede Korrektur aus dem
@@ -233,8 +285,14 @@ auf. Tagwerk merkt sich das für alle Tage.
   hat: Was inzwischen anders geändert wurde – etwa ein Feierabend oder „Ohne Mac
   weiterarbeiten“ aus dem Menü –, bleibt, und eine Meldung nennt es. Ergäbe das Widerrufen
   einen unzulässigen Tag (Beginn nicht vor Feierabend, ganztägige Abwesenheit neben
-  Einträgen), bleibt der Tag, wie er ist. Inzwischen erfasste Zeit bleibt immer – auch nach
-  „Alle Einträge löschen“, das die gelöschte erfasste Zeit zurückbringt.
+  Einträgen), bleibt der Tag, wie er ist. Beim Widerrufen von „Alle Einträge löschen“
+  bleiben neu erfasste Zeiten erhalten. Wer einen Feierabend am selben Tag mit ⌘Z
+  widerruft, setzt eine zuvor laufende Unterbrechung oder Arbeit ohne Mac fort. Das
+  gilt auch für das Widerrufen eines gelöschten laufenden Meetings. Die automatische
+  Erfassung in der Zwischenzeit weicht dann wieder der Pause bzw. dem Meeting.
+  Mit ⇧⌘Z kommen die zwischenzeitlich erfassten Abschnitte einschließlich der
+  Sperrlücken zurück. Das Fortlaufen eines Meetings verhindert auch nicht, dass
+  sich das Löschen eines früheren Telefonats widerrufen lässt.
 - **Filter** (Symbolleiste oder Menü „Darstellung“) – schränkt die Tabelle auf einen Zeitraum
   ein (dieser oder letzter Monat, dieses oder letztes Jahr), auf Tage mit Hinweisen oder auf
   korrigierte Tage; die Merkmale lassen sich kombinieren. Solange gefiltert wird, ist das
@@ -254,15 +312,15 @@ zu „Woche“ zeigt die Woche des ausgewählten Tags. In der Menüleisten-App e
 
 - Blättern mit ‹ › oder den Pfeiltasten, **Heute** (⌘T) springt zur aktuellen Woche.
 - Das Raster zeigt nur, was die Woche braucht: die Stunden, in denen gearbeitet wurde, mit
-  einer Stunde Luft davor und danach (mindestens neun Stunden, in der laufenden Woche bis
+  je zwei Stunden Platz davor und danach (mindestens neun Stunden, in der laufenden Woche bis
   zur aktuellen Uhrzeit), und freie Tage ohne Eintrag als schmale Spalten. Der Knopf mit
-  dem Doppelpfeil neben „Heute“ schaltet auf den ganzen Arbeitszeitrahmen um; die Wahl
+  dem Doppelpfeil neben „Heute“ zeigt alle 24 Stunden des Tages. Die Wahl
   bleibt gespeichert. Arbeit außerhalb des Rahmens ist in beiden Fällen zu sehen.
 - Jeder Tageskopf zeigt Arbeitszeit und Pausen des Tages, die Kopfzeile Arbeitszeit,
-  Pausen und Saldo der Woche. Pausen zählen überall nach den angezeigten Uhrzeiten
-  (15:25 – 15:45 sind 20 Min.), die Summe eines Tages ist die Summe seiner Pausen.
-  Genauso die Arbeitszeit: Ende − Beginn − Pausen ergibt sie genau, und Tage wie Salden
-  summieren sich ohne Rundungsreste zur Woche.
+  Pausen und Saldo der Woche. Arbeitszeit und Pausen werden innerhalb des
+  Arbeitszeitrahmens nach den angezeigten Uhrzeiten berechnet. Eine Pause von
+  15:25 bis 15:45 Uhr zählt als 20 Minuten. Die Tageswerte summieren sich ohne
+  Rundungsreste zur Woche.
 - Der Tooltip eines Blocks nennt manuelle Grenzen.
 - Ein Klick auf die Uhrzeit von Beginn oder Ende kopiert sie in die Zwischenablage.
 - Ein Doppelklick auf einen Tageskopf oder einen Abschnitt öffnet den Tag in der Ansicht
@@ -280,15 +338,27 @@ zu „Woche“ zeigt die Woche des ausgewählten Tags. In der Menüleisten-App e
   Arbeitsbeginn und Feierabend tragen eine Linie in Textfarbe. Ist eine Grenze manuell
   festgelegt, ist die Linie kräftiger und hat am rechten Ende einen Punkt. Das Ende eines
   laufenden Abschnitts („jetzt“) ist kein Feierabend und lässt sich nicht verschieben.
+- **Pause eintragen** – klicke mit der rechten Maustaste in einen Arbeitsabschnitt,
+  auch während eines Meetings, und wähle „Pause eintragen …“. Passe Beginn und Ende an.
+  Der Vorschlag berücksichtigt die Mindestpause des Tages und die verfügbare Zeit.
+  Die Pause muss in einem durchgehenden Arbeitsabschnitt liegen und darf keine andere
+  Pause überschneiden. Am Tagesrand änderst du Arbeitsbeginn oder Feierabend. Bei
+  laufender Arbeit darf eine Pause bis zur aktuellen Minute reichen.
+  Ein neuer Arbeitsbeginn kann direkt am Ende einer manuellen Pause liegen, ein
+  Feierabend direkt an ihrem Anfang. Auch beim Eintragen oder Verschieben der
+  Pause dürfen Arbeitsbeginn und Feierabend nicht in die Pause fallen.
+  Bei einer bestehenden Pause bietet der Rechtsklick „Pause ändern …“, Entfernen
+  und „Als Arbeit ohne Mac erfassen …“ an. Im Inspektor öffnet „Ändern …“ denselben Dialog.
 - Ein Rechtsklick zeigt als Menü alles, was an der Stelle geht: Tag bearbeiten, Uhrzeit
   kopieren, Arbeit ohne Mac eintragen oder löschen, Arbeitsbeginn bzw. Feierabend ändern
   (mit Uhrzeit-Feld) oder zurücksetzen und – an Arbeitstagen, auch künftigen –
   die Abwesenheit wählen (Urlaub, Krank, Feiertag, je ganz oder halb, Sonderurlaub,
   Zeitausgleich, keine; ganztags nur an einem Tag ohne andere Einträge) oder alle Einträge des Tages löschen.
-  Für „ändern …“ gelten dieselben Grenzen wie beim Ziehen: im Arbeitszeitrahmen, nicht in
-  der Zukunft und mindestens 5 Minuten vom anderen Ende entfernt; „Übernehmen“ ohne
-  Änderung bewirkt nichts. An freien Tagen lässt sich keine Abwesenheit eintragen, eine
-  vorhandene nur entfernen.
+  Für „ändern …“ gelten dieselben Grenzen wie beim Ziehen. Der Beginn muss vor dem
+  Feierabend liegen, beide dürfen außerhalb des Arbeitszeitrahmens liegen. Zeiten in
+  der Zukunft sind gesperrt. Die fünf Minuten sind nur das Raster beim Ziehen.
+  „Übernehmen“ ohne Änderung behält auch die Sekunden bei. An freien Tagen lassen
+  sich nur bereits eingetragene Abwesenheiten entfernen.
 - Eine Abwesenheit liegt als türkises, gestricheltes Band über dem Arbeitszeitrahmen des
   Tages, mit ihrer Art oben; Abschnitte, an denen trotzdem gearbeitet wurde, darüber.
 - Der Tag in Bearbeitung – derselbe, den in „Tage“ der Inspektor zeigt – trägt sein Datum
@@ -313,8 +383,9 @@ zu „Woche“ zeigt die Woche des ausgewählten Tags. In der Menüleisten-App e
   die die Arbeit ohne Mac beim Eintragen gekürzt hat, kommt nicht zurück.
 - Ein Klick auf einen freien Bereich öffnet den Dialog „Arbeit ohne Mac eintragen“ mit
   Beginn, Ende und Grund (Meeting, Telefonat, Networking, Sonstiges). In einer Pause ist
-  die ganze Pause vorgeschlagen, vor dem Arbeitsbeginn und nach dem Feierabend eine halbe
-  Stunde ab dem Klick. Fährt die Maus über einen freien Bereich, zeigt ein Rahmen genau
+  die ganze Pause vorgeschlagen, auch außerhalb des Arbeitszeitrahmens. Vor dem
+  Arbeitsbeginn und nach dem Feierabend schlägt Tagwerk abhängig vom verfügbaren Platz
+  eine halbe Stunde ab dem Klick vor. Fährt die Maus über einen freien Bereich, zeigt ein Rahmen genau
   diesen Vorschlag. Den Vorschlag nimmt der Dialog unverändert an, ebenso eine Eingabe, die
   genau eine Pause füllt – auch wenn sie kürzer ist als die Mindestdauer für Arbeit ohne
   Mac; kurz vor „jetzt“ beginnt der Vorschlag entsprechend früher. Zukünftige Zeiten lassen
@@ -416,7 +487,8 @@ Die Einstellungen stehen auf fünf Reitern:
   Einträgen und hängt nicht an der Mindestpause (die zu den Arbeitszeitregeln gehört): Auch ein Telefonat von zehn Minuten in
   einer langen Mittagspause oder vor dem Arbeitsbeginn lässt sich eintragen, wenn der Wert
   entsprechend gesenkt ist. Sie gilt für Einträge von Hand im Inspektor und in der
-  Wochenansicht, nicht für „Ohne Mac weiterarbeiten“ im Menü. Die Minuten für die Inaktivität lassen sich
+  Wochenansicht. Eine vollständig ausgefüllte Pause ist ausgenommen. „Ohne Mac
+  weiterarbeiten“ im Menü hat keine Mindestdauer. Die Minuten für die Inaktivität lassen sich
   erst einstellen, wenn die Erkennung eingeschaltet ist. Die Nachfrage nach langer Sperre
   braucht Mitteilungen. „Freie Tage“ entscheidet beim ersten Entsperren eines Tages und
   merkt sich das am Tag: Vergangene Tage ändern sich durch die Einstellung nicht – auch
@@ -452,10 +524,14 @@ Wahl:
 - **PDF** – die Übersicht zum Drucken auf A4, mit Wochensummen, Gesamtsumme und der Liste
   der Hinweise.
 
-CSV und PDF zeigen Arbeitszeit und Pausen wie das Fenster (nach den angezeigten
-Uhrzeiten). Der Saldo ist in allen drei Formaten derselbe wie im Fenster. Ein Tag ohne
-Saldo (Arbeit an einem freien Tag, die nicht zählt) hat in Markdown und PDF „–“, in CSV
-ein leeres Feld. Die Markdown-Datei enthält:
+Die Übersicht in CSV, PDF und Markdown zeigt den tatsächlichen Beginn und das
+tatsächliche Ende einschließlich Arbeit außerhalb des Rahmens. Die Summen für Arbeit
+und Pausen berücksichtigen nur den Arbeitszeitrahmen. CSV und PDF rechnen wie das
+Fenster nach den angezeigten Minuten. Auch ein Abschnitt von 09:00:10 bis 09:00:50
+innerhalb des Rahmens zählt als Arbeitstag. In der Minutenansicht steht dafür 0:00,
+in Markdown stehen 40 Sekunden. Der Saldo ist in allen drei Formaten derselbe wie
+im Fenster. Für Tage ohne Saldo erscheint in Markdown und PDF „–“. In CSV bleibt
+das Feld leer. Die Markdown-Datei enthält folgende Abschnitte.
 
 1. eine **Übersichtstabelle** mit Beginn, Ende, Arbeits- und Pausenzeit (sekundengenau)
    sowie Saldo je Tag (wie im Fenster nach den angezeigten Minuten) und einer Summenzeile,
@@ -468,11 +544,15 @@ Ein Markdown-Export lässt sich wieder einlesen: im Fenster „Aufzeichnungen“
 „Importieren …“ (⇧⌘I) oder mit `Tagwerk --import <datei.md>`. Die enthaltenen Tage
 ersetzen dabei die vorhandenen Einträge dieser Tage; das Fenster nennt vorher, wie viele
 Tage betroffen sind. Vor dem Import sichert Tagwerk den Stand eigens im Ordner `backups`
-(`tagwerk-JJJJ-MM-TT-vor-import-HHMMSS.db`) – damit lässt er sich zurückholen. Tage, die
-auch das Fenster nicht zuließe, werden übersprungen und genannt: Zeiten in der Zukunft,
-ein Arbeitsbeginn, der nicht vor dem Feierabend liegt, eine ganztägige Abwesenheit neben
-anderen Einträgen. CSV und PDF lassen sich nicht einlesen – ihnen fehlen die erfassten
-Perioden.
+(`tagwerk-JJJJ-MM-TT-vor-import-HHMMSS.db`). Mehrere Sicherungen in derselben
+Sekunde erhalten fortlaufende Nummern.
+
+Eine Pause darf über einem Meeting liegen. Die Reihenfolge der beiden Zeilen ist
+gleichgültig. Überschneiden sich dagegen zwei Tätigkeiten ohne Mac oder zwei Pausen,
+überspringt Tagwerk den betroffenen Tag mit einem Hinweis. Das gilt auch für eine
+Tagesgrenze in einer Pause, Zeiten in der Zukunft, einen Beginn zur selben Zeit wie der
+Feierabend oder später sowie ganztägige Abwesenheiten neben anderen Einträgen.
+CSV und PDF lassen sich nicht einlesen. Ihnen fehlen die erfassten Perioden.
 
 ## Regeln
 
@@ -490,12 +570,12 @@ erfasste Arbeitszeit ändern sie nicht.
 | Höchstarbeitszeit    | mehr als 10 Std. Arbeit an einem Tag; Mitteilung bei 9:45 und 10 Std. (abschaltbar) |
 | Erfassung            | Beginn und Ende durch Entsperren/Sperren, Arbeit unterbrechen/Weiter arbeiten oder Ohne Mac weiterarbeiten; keine Zeiten in der Zukunft (Abwesenheiten schon) |
 
-Pausen, Ruhezeit und Höchstarbeitszeit prüft Tagwerk zuerst mit der gezählten Arbeitszeit
-und dann mit der tatsächlichen – samt der Zeit außerhalb des Arbeitszeitrahmens, denn das
-Gesetz fragt nicht danach, was gezählt wird. Ergibt sich der Verstoß erst so, sagt der
-Hinweis es dazu („Ruhezeit nur 9:45 Std. – vorgeschrieben sind 11 Std. (§ 5 ArbZG), mit der
-Zeit außerhalb des Arbeitszeitrahmens“). Außen vor bleiben Abschnitte unter einer Minute,
-die Zeit nach dem Feierabend und was an einem freien Tag erfasst, aber nicht gezählt ist.
+Für die Hinweise zu Pausen, Ruhezeit und Höchstarbeitszeit verwendet Tagwerk die
+tatsächliche Arbeitszeit einschließlich der Arbeit außerhalb des Arbeitszeitrahmens.
+Der Hinweis nennt das ausdrücklich, wenn solche Zeiten in die Prüfung eingehen.
+Abschnitte außerhalb des Rahmens unter einer Minute bleiben dabei unberücksichtigt.
+Das gilt auch für automatisch erfasste Zeit nach dem Feierabend oder an freien
+Tagen ohne „Heute erfassen“.
 
 > [!NOTE]
 > Der Saldo vergleicht die Arbeitszeit mit dem Soll. Jeder Arbeitstag bis gestern zählt
@@ -734,9 +814,10 @@ nicht nach FIPS 140 oder anderen Normen zertifiziert.
 
 ### Ältere Versionen
 
-Die Markdown-Datei `tagwerk.md` früherer Versionen wird beim
-ersten Start einmalig in die Datenbank übernommen und danach in `tagwerk.md.importiert`
-umbenannt. Ab Version 1.2.0 nutzt die Datenbank Schema 3; Tagwerk 1.1 und älter können
+Beim ersten Start prüft Tagwerk die Datei `tagwerk.md` nach denselben Regeln wie
+beim manuellen Import und übernimmt die gültigen Tage. Die Originaldatei bleibt
+unter `tagwerk.md.importiert` erhalten. Gibt es dort bereits eine Datei, behält das
+Original seinen Namen. Auf übersprungene Tage weist Tagwerk hin. Ab Version 1.2.0 nutzt die Datenbank Schema 3; Tagwerk 1.1 und älter können
 sie danach nicht mehr öffnen – zurück geht es nur mit einem Backup aus `backups/` von
 einem Tag vor dem Update. Die Abwesenheiten liegen in einer eigenen Tabelle ohne neue
 Schema-Version: Ältere Versionen ab 1.2.0 öffnen die Datenbank weiter, kennen die
@@ -770,29 +851,52 @@ Menüleiste zeichnet die App selbst (`src/glyphs.rs`).
 <summary>Testdaten</summary>
 <br>
 
-`testdata/testdb.sh` erzeugt eine Testdatenbank, die immer bis gestern reicht: 18 volle
-Kalendermonate plus die Tage des laufenden Monats, Wochensummen um 39 Stunden ± 8 %.
-Kein Werktag bleibt ohne Eintrag: Die bundesweiten Feiertage sind als „Feiertag“
-eingetragen, dazu 30 Urlaubstage im Jahr (Karwoche, Brückentag nach Himmelfahrt, zwei bis
-drei Wochen im Sommer, eine Herbstwoche, zwischen den Jahren, Heiligabend und Silvester als
-halbe Tage, der Rest einzeln) und 6 Tage Zeitausgleich (zuerst Brückentage, sonst
-Freitage). Die Mehrarbeit dafür ist über das Jahr verteilt, das Zeitkonto pendelt um null.
-Alle sechs Monate gibt es einen Tag Sonderurlaub; am Samstag der Woche davor wird 4 bis 6
-Stunden gearbeitet (mit „Heute erfassen“ – im Saldo zählt das nur, wenn die
-Arbeitszeitregeln es vorsehen).
-An rund 25 % der Tage gibt es Arbeit ohne Mac (Meeting,
-Telefonat, Networking, Sonstiges – bei gesperrtem Mac, vor dem Beginn oder nach dem Ende,
-auch Meeting und Telefonat direkt hintereinander als zwei Abschnitte), dazu alle sechs
-Wochen dieselben Regelverstöße: zu kurze Ruhezeit, Arbeit vor 7 und nach 22 Uhr, zu wenig
-Pause. An rund 10 % der Tage wird außerdem mehr als 6 Stunden ohne Pause durchgearbeitet.
-Datenbank und Markdown-Quelle landen in `target/testdata/` und werden bei jedem Aufruf
-neu erzeugt.
+`testdata/testdb.sh` baut die Testdaten in einem temporären Verzeichnis auf. Erst nach
+erfolgreicher Prüfung ersetzt das Skript die Dateien `target/testdata/tagwerk.db` und
+`target/testdata/testdaten.md`. Die Daten umfassen 18 volle Kalendermonate und den
+laufenden Monat bis gestern. Jeder Werktag hat einen Eintrag.
 
 ```bash
-testdata/testdb.sh             # target/testdata/tagwerk.db neu bauen
-testdata/testdb.sh --install   # zusätzlich als zentrale Datenbank einsetzen
+testdata/testdb.sh             # neu erzeugen und prüfen
+testdata/testdb.sh --check     # vorhandene Testdaten in einer Kopie erneut prüfen
+testdata/testdb.sh --install   # neu erzeugen, prüfen und als zentrale Datenbank einsetzen
 testdata/testdb.sh --restore   # die echten Daten zurückholen
 ```
+
+**Arbeitszeiten und Abwesenheiten.** Die Arbeitswoche hat 39 Stunden, während einer
+vierwöchigen Teilzeitphase 35 Stunden. Die Mindestpause steigt in dieser Zeit von
+15 auf 20 Minuten. Die Wochensumme weicht höchstens 8 % vom anteiligen Budget der
+Anwesenheitstage ab. Das gilt auch einschließlich der Samstagsarbeit. Halbe Tage
+und Teilwochen gehen anteilig ein. Zeitausgleich belastet weiterhin das Zeitkonto.
+Die Planung berücksichtigt Feiertage, 30 Urlaubstage und sechs Zeitausgleichstage
+je Kalenderjahr, einen Krankheitsfall und alle sechs Monate einen Tag Sonderurlaub.
+Am Samstag der Vorwoche fallen vier bis sechs Stunden Arbeit an, die im Saldo
+unberücksichtigt bleiben.
+
+**Testfälle.** Rund 25 % der Arbeitstage enthalten Arbeit ohne Mac. An rund 10 %
+wird länger als sechs Stunden ohne Pause gearbeitet. Dazu kommen die wiederkehrenden
+Hinweise zu Ruhezeiten, Pausendauer und Arbeit außerhalb des Rahmens. Die Ausgabe
+nennt die Daten der festen Testfälle, darunter rein manuelle Tage, einzelne
+Tagesgrenzen, eine sekundengenaue Sperre, eine mit einem Meeting kombinierte Pause,
+eine verkürzte Pause mit zwei Telefonaten, Pausen vor und nach 07:00 Uhr, ein 10-Minuten-Telefonat
+an der eingestellten Mindestdauer, Arbeit bis 24:00 Uhr und ein nicht gezählter
+freier Tag. Hinweise und Ruhezeiten richten sich nach der tatsächlichen Arbeit.
+Die Stunden im Zeitkonto werden aus den angezeigten Minuten im Rahmen berechnet.
+
+**Kontrolle.** Der Prüflauf importiert die Quelle mit dem lokalen Tagwerk-Binary,
+vergleicht alle acht Tabellen und prüft je Tag Uhrzeiten, Arbeit, Pausen, Soll,
+Saldo, Abwesenheit, Korrekturstatus und Hinweise im CSV-Export. Er prüft auch
+den Gesamtsaldo im Markdown-Export. Nach einem erneuten Import müssen die
+Rohdaten und die CSV-Ausgabe übereinstimmen. Bereits ein übersprungener Tag
+bricht den Aufbau ab. Einstellungen und Regelstände fehlen im Markdown-Format
+und werden daher in den Testdatenbanken separat gesetzt.
+
+`--check` verwendet den Stichtag und Startwert aus der vorhandenen Quelle.
+Manuelle Änderungen an den Testdaten werden als Abweichungen gemeldet.
+Nach dem ersten Build laufen die zusätzlichen Tests mit
+`python3 -B -m unittest discover -s testdata -v`. Für eine separate Markdown-Quelle
+unterstützt `python3 testdata/generate_testdata.py` weiterhin `--today JJJJ-MM-TT`
+und `--seed ZAHL`.
 
 Mit `--install` wird die zentrale Datenbank vorher nach
 `~/Library/Application Support/Tagwerk/vor-testdaten/` gesichert – außer sie enthält

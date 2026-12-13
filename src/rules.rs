@@ -19,9 +19,9 @@
 //!   solche Pause sind ebenfalls ein Verstoß.
 //! - **Ruhezeit** (§ 5 ArbZG) – mindestens 11 Std. zwischen zwei Arbeitstagen.
 //!
-//! Pausen, Höchstarbeitszeit und Ruhezeit werden zuerst mit der gezählten Arbeitszeit geprüft
-//! und dann mit der tatsächlichen – samt der Zeit außerhalb des Arbeitszeitrahmens
-//! ([`Day::actual_spans`]); der Hinweis sagt dann, dass sie mitgerechnet ist.
+//! Die Hinweise berücksichtigen die tatsächliche Arbeit einschließlich der Abschnitte
+//! außerhalb des Zeitrahmens ([`Day::actual_spans`]).
+//!
 //! - **Höchstarbeitszeit** – mehr als 10 Std. am Tag gelten als Verstoß; bei 9:45 und 10 Std.
 //!   kommt eine Mitteilung (siehe [`LimitWatch`]).
 
@@ -545,8 +545,8 @@ pub fn parse_hours(s: &str) -> Option<i64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
     /// Zu wenig Pause für die Arbeitszeit (`required` Sekunden vorgeschrieben). `outside` hier
-    /// und bei den nächsten drei: Der Verstoß ergibt sich erst mit der Arbeit außerhalb des
-    /// Arbeitszeitrahmens, die nicht gezählt wird.
+    /// und bei den nächsten drei zeigt an, dass die Prüfung Arbeit außerhalb
+    /// des Arbeitszeitrahmens einbezieht.
     Breaks { required: i64, outside: bool },
     /// Mehr als 6 Stunden am Stück ohne Pause gearbeitet (`work` Sekunden).
     LongStretch { work: i64, outside: bool },
@@ -566,12 +566,12 @@ pub enum Warning {
 
 impl Warning {
     pub fn text(&self) -> String {
-        // Der Verstoß ergibt sich erst mit der Zeit, die nicht gezählt wird: dazusagen, sonst
+        // Der Hinweis berücksichtigt auch Zeiten außerhalb des Rahmens, sonst
         // passt der Hinweis nicht zur angezeigten Arbeitszeit.
         let with = |outside: &bool| if *outside { ", mit der Zeit außerhalb des Arbeitszeitrahmens" } else { "" };
         match self {
             Warning::Breaks { required, outside } => format!(
-                "Ab {} Std. Arbeit sind {} Min. Pause vorgeschrieben (§ 4 ArbZG){}",
+                "Bei mehr als {} Std. Arbeit sind {} Min. Pause vorgeschrieben (§ 4 ArbZG){}",
                 if *required >= 45 * 60 { 9 } else { 6 },
                 required / 60,
                 with(outside)
@@ -603,9 +603,8 @@ impl Warning {
 /// `00:00–00:24 Uhr`, `06:30–07:00 und 22:00–23:15 Uhr` bzw. bei vielen Abschnitten
 /// `4 Zeiträume (1:05 Std.)`.
 fn fmt_spans(spans: &[Span]) -> String {
-    // auf volle Minuten gerundet (23:59:59 wird 24:00)
-    let round = |t: i64| fmt_clock((t + 30) / 60 * 60);
-    let parts: Vec<String> = spans.iter().map(|s| format!("{}–{}", round(s.from), round(s.to))).collect();
+    // Dieselbe Minute wie im Zeitfeld und auf dem Wochenblock anzeigen.
+    let parts: Vec<String> = spans.iter().map(|s| format!("{}–{}", fmt_clock(s.from), fmt_clock(s.to))).collect();
     match parts.as_slice() {
         [] => String::new(),
         [one] => format!("{one} Uhr"),
@@ -613,7 +612,7 @@ fn fmt_spans(spans: &[Span]) -> String {
         _ => format!(
             "{} Zeiträume ({})",
             parts.len(),
-            fmt_hm(spans.iter().map(Span::len).sum())
+            fmt_hm(spans.iter().map(|sp| crate::day::shown_len(sp.from, sp.to)).sum())
         ),
     }
 }
@@ -647,9 +646,8 @@ fn legal_checks(spans: &[Span], outside: bool) -> [Option<Warning>; 3] {
 /// Hinweise für den Tag `date`. `days` muss nach Datum sortiert sein; der vorige
 /// Arbeitstag wird für die Ruhezeit gebraucht.
 ///
-/// Pausen, Höchstarbeitszeit und Ruhezeit werden zweimal geprüft: mit der gezählten Arbeitszeit
-/// und – wenn das nichts ergibt – mit der tatsächlichen samt der Zeit außerhalb des
-/// Arbeitszeitrahmens ([`Day::actual_spans`]). Das Gesetz fragt nicht danach, was gezählt wird.
+/// Für Pausen, Höchstarbeitszeit und Ruhezeit gilt die tatsächliche Arbeit.
+/// Die angerechneten Zeiten dienen hier nur zur Erklärung abweichender Werte.
 pub fn day_warnings(days: &[Day], date: NaiveDate, s: &Settings) -> Vec<Warning> {
     let Some(idx) = days.iter().position(|d| d.date == date) else { return Vec::new() };
     let day = &days[idx];
@@ -658,26 +656,21 @@ pub fn day_warnings(days: &[Day], date: NaiveDate, s: &Settings) -> Vec<Warning>
     let work: i64 = spans.iter().map(|x| x.len()).sum();
     let actual = day.actual_spans(s);
 
-    let counted = legal_checks(&spans, false);
-    let with_outside = if actual == spans { [None, None, None] } else { legal_checks(&actual, true) };
-    out.extend(counted.into_iter().zip(with_outside).filter_map(|(c, a)| c.or(a)));
+    out.extend(legal_checks(&actual, actual != spans).into_iter().flatten());
 
-    // Ruhezeit seit dem Ende des letzten Tages mit Arbeit – gezählt bzw. tatsächlich.
-    let rest = |first: Option<&Span>, prev: Option<(NaiveDate, i64)>| {
-        let (first, (prev_date, prev_end)) = (first?, prev?);
-        Some((date - prev_date).num_days() * DAY_END + first.from - prev_end)
-    };
-    let before = &days[..idx];
-    let counted_rest = rest(
-        spans.first(),
-        before.iter().rev().find_map(|d| d.record(s).filter(|r| r.work_secs > 0).map(|r| (d.date, r.last_end))),
-    );
-    let actual_rest =
-        rest(actual.first(), before.iter().rev().find_map(|d| d.actual_spans(s).last().map(|l| (d.date, l.to))));
-    match (counted_rest, actual_rest) {
-        (Some(rest), _) if rest < MIN_REST => out.push(Warning::Rest { rest, outside: false }),
-        (_, Some(rest)) if rest < MIN_REST => out.push(Warning::Rest { rest, outside: true }),
-        _ => {}
+    // Der vorige Arbeitstag kann vollständig außerhalb des Rahmens liegen.
+    if let Some(first) = actual.first() {
+        let prev = days[..idx].iter().rev().find_map(|d| {
+            d.actual_spans(s).last().map(|last| (d, last.to))
+        });
+        if let Some((prev, end)) = prev {
+            let rest = (date - prev.date).num_days() * DAY_END + first.from - end;
+            if rest < MIN_REST {
+                let outside = spans.first().is_none_or(|p| p.from != first.from)
+                    || prev.spans(s).last().is_none_or(|p| p.to != end);
+                out.push(Warning::Rest { rest, outside });
+            }
+        }
     }
     // Arbeit an einem Tag ohne Soll: Sie geht nur in den Saldo ein, wenn der Stand es vorsieht –
     // am Wochenende wie an einem abgewählten Arbeitstag.
@@ -1077,7 +1070,7 @@ mod tests {
     #[test]
     fn warnings() {
         let s = Settings::default();
-        // Montag bis 22:00, Dienstag ab 07:00: nur 9 Std. Ruhezeit
+        // Montag bis 22:00, Dienstag ab 06:30: nur 8:30 Std. Ruhezeit
         let mut mon = Day::new(date(16));
         mon.add_period(h(12, 0), h(22, 0));
         let mut tue = Day::new(date(17));
@@ -1091,7 +1084,7 @@ mod tests {
         assert!(!w.iter().any(|x| matches!(x, Warning::MaxHours { .. })), "genau 10 Std. sind erlaubt");
 
         let w = day_warnings(&days, date(17), &s);
-        assert!(w.contains(&Warning::Rest { rest: h(9, 0), outside: false }), "{w:?}");
+        assert!(w.contains(&Warning::Rest { rest: h(8, 30), outside: true }), "{w:?}");
         let outside = Warning::OutsideFrame { spans: vec![Span::new(h(6, 30), h(7, 0))], frame: s.rules(date(17)).frame_text() };
         assert!(w.contains(&outside), "{w:?}");
         assert_eq!(
@@ -1143,6 +1136,19 @@ mod tests {
     }
 
     #[test]
+    fn consistency_outside_notice_and_table_show_the_same_minutes() {
+        let s = Settings::default();
+        for sec in 0..60 {
+            let mut d = Day::new(date(16));
+            d.add_period(h(5, 10) + sec, h(6, 40) + sec);
+            let (start, end) = d.report_bounds(&s);
+            let expected = format!("{}–{} Uhr", fmt_clock(start.unwrap()), fmt_clock(end.unwrap()));
+            let warnings = day_warnings(&[d], date(16), &s);
+            assert!(warnings[0].text().starts_with(&expected));
+        }
+    }
+
+    #[test]
     fn outside_frame_text_lists_times() {
         let s = Settings::default();
         // wie in der Nacht: entsperrt 00:00–00:02 und 00:15–00:24 (13 Min. Sperre zählt mit),
@@ -1166,7 +1172,7 @@ mod tests {
         let many = Warning::OutsideFrame { spans: vec![Span::new(0, 600); 4], frame: WorkRules::DEFAULT.frame_text() };
         assert!(many.text().starts_with("4 Zeiträume (0:40 Std.) außerhalb"), "{}", many.text());
         let late = Warning::OutsideFrame { spans: vec![Span::new(h(23, 22) + 34, DAY_END - 1)], frame: WorkRules::DEFAULT.frame_text() };
-        assert!(late.text().starts_with("23:23–24:00 Uhr außerhalb"), "{}", late.text());
+        assert!(late.text().starts_with("23:22–23:59 Uhr außerhalb"), "{}", late.text());
     }
 
     #[test]
@@ -1534,6 +1540,22 @@ mod tests {
     }
 
     #[test]
+    fn consistency_same_pause_threshold_before_and_after_a_short_break() {
+        let s = Settings::default();
+        for pause in [0, 15, 30, 45] {
+            let mut d = Day::new(date(16));
+            d.add_period(h(6, 0), h(15, 45));
+            d.add_break(h(11, 30), h(11, 30) + pause * 60);
+            let warnings = day_warnings(&[d], date(16), &s);
+            let required = warnings.iter().find_map(|w| match w {
+                Warning::Breaks { required, .. } => Some(*required),
+                _ => None,
+            });
+            assert_eq!(required, (pause < 45).then_some(45 * 60), "Pause {pause}");
+        }
+    }
+
+    #[test]
     fn legal_checks_see_work_outside_the_frame() {
         let s = Settings::default();
         // Montag bis 23:30 Uhr am Mac (gezählt bis 22:00), Dienstag ab 09:15 Uhr.
@@ -1562,7 +1584,7 @@ mod tests {
         long.add_period(h(11, 45), h(19, 0));
         let w = day_warnings(&[long], date(18), &s);
         let max: Vec<&Warning> = w.iter().filter(|x| matches!(x, Warning::MaxHours { .. })).collect();
-        assert_eq!(max, [&Warning::MaxHours { work: h(11, 15), outside: false }]);
+        assert_eq!(max, [&Warning::MaxHours { work: h(13, 15), outside: true }]);
         // Ein kurzer Blick auf den Mac in der Nacht (unter einer Minute) verkürzt keine Ruhezeit.
         let mut thu = Day::new(date(19));
         thu.add_period(h(2, 0), h(2, 0) + 30);
