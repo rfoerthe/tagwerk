@@ -27,7 +27,7 @@
 //! Alle Uhrzeiten sind Sekunden seit Mitternacht (`0..=86_400`).
 
 use crate::rules::{Settings, LEGAL_BREAK_SEGMENT};
-use chrono::{NaiveDate, NaiveTime, Timelike};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
 /// Mitternacht am Ende des Tages (24:00:00).
 pub const DAY_END: i64 = 86_400;
@@ -558,20 +558,60 @@ impl Day {
         taken
     }
 
+    /// Laufende Arbeit ohne Mac darf weder eine nachgetragene Pause noch
+    /// einen später gesetzten Arbeitsbeginn beim nächsten Speichern überschreiben.
+    pub fn away_start(&self, since: NaiveDateTime, now: NaiveDateTime, note: &str) -> NaiveDateTime {
+        let after_break = self.breaks.iter().map(|b| b.to).max().unwrap_or(0);
+        let after_other = self.work.iter().filter(|w| w.note != note).map(|w| w.to).max().unwrap_or(0);
+        let from = after_break.max(after_other).max(self.start.unwrap_or(0));
+        let earliest = self.date.and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(from);
+        since.max(earliest).min(now)
+    }
+
+    /// Platz für eine weitere Pause, auf ganze Minuten begrenzt. Eine Pause
+    /// braucht Arbeit davor und danach. Bei einem laufenden Tag ist „bis jetzt“ möglich.
+    pub fn break_windows(&self, s: &Settings, now: NaiveDateTime) -> Vec<Span> {
+        if self.date > now.date() || self.uncounted() || self.locks_entries() {
+            return Vec::new();
+        }
+        let spans = self.unclipped_spans(s);
+        let min = s.rules(self.date).min_pause;
+        let mut windows = Vec::new();
+        for (i, sp) in spans.iter().enumerate() {
+            let from = if i == 0 { sp.from / 60 * 60 + 60 } else { (sp.from + 59) / 60 * 60 };
+            let live = self.date == now.date() && self.end.is_none() && sp.to / 60 == secs_of(now.time()) / 60;
+            let to = sp.to / 60 * 60 - if i + 1 == spans.len() && !live { 60 } else { 0 };
+            if to - from >= min {
+                windows.push(Span::new(from, to));
+            }
+        }
+        windows
+    }
+
     pub fn sort_breaks(&mut self) {
         self.breaks.sort_by_key(|b| (b.from, b.to));
     }
 
-    /// Manuelle Pause eintragen. Arbeit ohne Mac in dieser Zeit entfällt (die letzte
-    /// Angabe gilt).
+    /// Pausen überdecken die ursprüngliche Tätigkeit. Sie bleibt für eine spätere
+    /// Änderung oder das Entfernen der Pause erhalten.
     pub fn add_break(&mut self, from: i64, to: i64) {
         let (from, to) = (from.clamp(0, DAY_END), to.clamp(0, DAY_END));
         if to <= from {
             return;
         }
-        self.cut_work(from, to);
         self.breaks.push(Break { from, to });
         self.sort_breaks();
+    }
+
+    /// Die im Inspektor und in der Woche einzeln bearbeitbaren Stücke.
+    pub fn visible_work(&self) -> Vec<WorkBlock> {
+        self.work.iter().flat_map(|w| {
+            let mut pieces = vec![w.span()];
+            for b in &self.breaks {
+                pieces = subtract(pieces, Span::new(b.from, b.to));
+            }
+            pieces.into_iter().map(|p| WorkBlock { from: p.from, to: p.to, note: w.note.clone() })
+        }).collect()
     }
 
     /// Arbeit ohne Mac zwischen `from` und `to` entfernen (Blöcke werden gekürzt oder geteilt).
@@ -688,7 +728,11 @@ impl Day {
         // stammen – und ohne erfasste Zeit füllten sie sonst die ganze Spanne dazwischen (wer
         // „Erfasste Zeit zählen“ abschaltet, bekäme mehr Arbeitszeit statt weniger).
         let (start, end) = if self.uncounted() { (None, None) } else { (self.start, self.end) };
-        if let Some(s) = start {
+        // Ohne Erfassung bilden zwei manuelle Grenzen bereits den ganzen Arbeitstag.
+        // Termine darin beschreiben die Tätigkeit, die Lücken dazwischen sind keine Pausen.
+        if let (true, Some(s), Some(e)) = (unlocked.is_empty(), start, end) {
+            spans = vec![Span::new(s, e)];
+        } else if let Some(s) = start {
             // Beginn vor einem Entsperren: die Zeit bis zum ersten Entsperren danach zählt mit.
             let first = if unlocked.is_empty() {
                 spans.first().map(|x| x.from).unwrap_or(end.unwrap_or(s))
@@ -723,6 +767,28 @@ impl Day {
             spans = subtract(spans, Span::new(b.from, b.to));
         }
         spans
+    }
+
+    /// Tabelle und Export schließen auch Arbeit ohne Mac ein, die nachträglich
+    /// vor dem manuellen Beginn oder nach dem Feierabend hinzugekommen ist.
+    pub fn report_bounds(&self, s: &Settings) -> (Option<i64>, Option<i64>) {
+        let spans = self.unclipped_spans(s);
+        match (spans.first(), spans.last()) {
+            (Some(first), Some(last)) => (Some(first.from), Some(last.to)),
+            _ if !self.uncounted() => (self.start, self.end),
+            _ => (None, None),
+        }
+    }
+
+    /// Die Bearbeitung zeigt den gesetzten Wert, auch bei zusätzlichen Terminen.
+    /// Der Arbeitszeitrahmen begrenzt nur die Anrechnung.
+    pub fn edit_bounds(&self, s: &Settings) -> (Option<i64>, Option<i64>) {
+        let spans = self.unclipped_spans(s);
+        let manual = !self.uncounted();
+        (
+            self.start.filter(|_| manual).or_else(|| spans.first().map(|p| p.from)),
+            self.end.filter(|_| manual).or_else(|| spans.last().map(|p| p.to)),
+        )
     }
 
     /// Effektive Arbeitsabschnitte nach den Einstellungen `s`.
@@ -1265,6 +1331,23 @@ mod tests {
     }
 
     #[test]
+    fn meetings_do_not_shorten_a_manual_day() {
+        let mut d = Day::new(NaiveDate::from_ymd_opt(2026, 11, 16).unwrap());
+        d.set_start(Some(h(8, 0)));
+        d.set_end(Some(h(17, 0)));
+        for hour in [9, 14] {
+            d.add_work(h(hour, 0), h(hour + 1, 0), "Meeting");
+            assert_eq!(d.spans(&st()), [Span::new(h(8, 0), h(17, 0))]);
+        }
+        d.add_break(h(12, 0), h(12, 30));
+        assert_eq!(work(&d), h(8, 30));
+        d.add_work(h(12, 0), h(12, 15), "Telefonat");
+        assert_eq!(work(&d), h(8, 45));
+        d.add_work(h(18, 0), h(18, 30), "Meeting");
+        assert_eq!(work(&d), h(9, 15));
+    }
+
+    #[test]
     fn work_without_mac_fills_lock_gap() {
         // Mittags gesperrt 11:58–12:41, dabei 12:00–12:35 telefoniert: Die Reste (2 bzw.
         // 6 Min.) sind kürzer als die Mindestpause und zählen ebenfalls als Arbeit.
@@ -1343,13 +1426,14 @@ mod tests {
         );
         let mut d = day();
         d.add_work(h(12, 0), h(12, 30), "Meeting");
-        // Pause darüber: die Arbeit wird geteilt
+        // Die Anzeige wird geteilt, der Termin bleibt wiederherstellbar.
         d.add_break(h(12, 10), h(12, 15));
         assert_eq!(
-            d.work.iter().map(|w| (w.from, w.to)).collect::<Vec<_>>(),
+            d.visible_work().iter().map(|w| (w.from, w.to)).collect::<Vec<_>>(),
             vec![(h(12, 0), h(12, 10)), (h(12, 15), h(12, 30))]
         );
-        assert_eq!(d.work[1].note, "Meeting");
+        assert_eq!(d.visible_work()[1].note, "Meeting");
+        assert_eq!(d.work.len(), 1);
         assert_eq!(d.breaks, vec![Break { from: h(12, 10), to: h(12, 15) }]);
         // Arbeit darüber: die Pause entfällt
         d.add_work(h(12, 5), h(12, 20), "");

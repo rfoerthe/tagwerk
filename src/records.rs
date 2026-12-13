@@ -208,6 +208,10 @@ pub(crate) fn time_field(date: NaiveDate, secs: i64) -> Retained<NSDatePicker> {
     p
 }
 
+pub(crate) fn limit_time_field(picker: &NSDatePicker, date: NaiveDate, since: i64) {
+    picker.setMaxDate(Some(&to_nsdate(at(date, since))));
+}
+
 /// Sekunden seit Mitternacht aus einem Uhrzeit-Feld, auf die angezeigte Minute abgerundet
 /// (ein Vorschlag mit Sekunden, z. B. das Ende einer Pause, behält sonst seine Sekunden).
 pub(crate) fn picker_secs(p: &NSDatePicker) -> Option<i64> {
@@ -523,6 +527,8 @@ struct Corrections {
     absence: Option<Absence>,
     /// Freier Tag: Was gilt für die automatische Erfassung (siehe [`Day::free_day`])?
     free_day: Option<FreeDay>,
+    /// Zustand für Korrekturen am Termin und den Widerruf von Feierabend oder Löschen.
+    live: Option<Status>,
     /// Automatisch erfasste Zeiten (`None`: bleiben unberührt).
     periods: Option<Vec<Span>>,
 }
@@ -536,6 +542,7 @@ impl Corrections {
             work: day.work.clone(),
             absence: day.absence,
             free_day: day.free_day,
+            live: None,
             periods: None,
         }
     }
@@ -543,6 +550,26 @@ impl Corrections {
     /// Der ganze Tag samt automatisch erfasster Zeiten.
     fn whole(day: &Day) -> Self {
         Self { periods: Some(day.periods.clone()), ..Self::of(day) }
+    }
+
+    fn activity_to_restore(&self, done: &Self) -> Option<Status> {
+        self.live.filter(|_| done.free_day == Some(FreeDay::Stopped) || done.end.is_some() && self.end.is_none())
+    }
+
+    /// Laufende Arbeit bis zum inzwischen gespeicherten Ende verlängern. Bei einer
+    /// Pause bis „jetzt“ gibt es anfangs noch keinen Abschnitt nach der Pause.
+    fn work_until(&self, end: i64) -> Vec<WorkBlock> {
+        let mut work = self.work.clone();
+        if let Some(Status::Away(since, activity)) = self.live {
+            let from = secs_of(since.time());
+            let note = activity.note();
+            match work.last_mut() {
+                Some(last) if last.from <= from && from <= last.to && last.note == note => last.to = last.to.max(end),
+                _ if end > from => work.push(WorkBlock { from, to: end, note: note.to_string() }),
+                _ => {}
+            }
+        }
+        work
     }
 
     /// Den Schritt von `done` (dem Stand, den er hinterlassen hat) nach `target` am Tag `day`
@@ -575,7 +602,14 @@ impl Corrections {
         }
         result.start = pick(&day.start, &done.start, &target.start, "Arbeitsbeginn", &mut kept);
         result.breaks = pick(&day.breaks, &done.breaks, &target.breaks, "Pausen", &mut kept);
-        result.work = pick(&day.work, &done.work, &target.work, "Arbeit ohne Mac", &mut kept);
+        // Nur den Zuwachs desselben laufenden Termins übernehmen. Alle anderen
+        // Änderungen durchlaufen den normalen Drei-Wege-Abgleich.
+        let end = match (done.live, day.work.last()) {
+            (Some(Status::Away(since, activity)), Some(cur))
+                if cur.from <= secs_of(since.time()) && secs_of(since.time()) <= cur.to && cur.note == activity.note() => cur.to,
+            _ => 0,
+        };
+        result.work = pick(&day.work, &done.work_until(end), &target.work_until(end), "Arbeit ohne Mac", &mut kept);
         result.end = pick(&day.end, &done.end, &target.end, "Feierabend", &mut kept);
         result.absence = pick(&day.absence, &done.absence, &target.absence, "Abwesenheit", &mut kept);
         result.free_day = pick(&day.free_day, &done.free_day, &target.free_day, "Erfasste Zeit zählen", &mut kept);
@@ -727,6 +761,15 @@ impl History {
 }
 
 impl Model {
+    fn update_status(&mut self, status: Option<Status>) -> bool {
+        let old = std::mem::replace(&mut self.status, status);
+        if old != status && matches!((old, status), (Some(Status::Break(_)), _) | (_, Some(Status::Break(_)))) {
+            // Der Inspektor muss die Obergrenze des Feierabend-Felds neu setzen.
+            self.built = None;
+        }
+        old != status
+    }
+
     fn day(&self, date: NaiveDate) -> Option<&Day> {
         self.days.iter().find(|d| d.date == date)
     }
@@ -863,12 +906,11 @@ enum Mode {
 /// Verbindung zur Menüleisten-App.
 #[derive(Clone, Copy)]
 pub struct Embed {
-    /// Nach jeder Änderung an der Datenbank.
-    pub on_change: fn(),
+    /// Beim Widerrufen von Feierabend oder Löschen auch den früheren Zustand übergeben.
+    pub on_change: fn(Option<Status>),
     /// Stand für die Wochenansicht (inklusive laufender Periode).
     pub week: fn() -> Option<week_view::Snapshot>,
-    /// Arbeit ohne Mac aus der Wochenansicht eintragen bzw. löschen.
-    pub add_work: week_view::AddWork,
+    /// Beim Löschen laufende Arbeit ohne Mac beenden.
     pub remove_work: week_view::RemoveWork,
 }
 
@@ -903,9 +945,9 @@ fn embedded() -> bool {
 }
 
 /// Meldet der Menüleisten-App, dass sich die Datenbank geändert hat.
-fn notify_change() {
+fn notify_change(restore: Option<Status>) {
     if let Some(e) = EMBED.with(|c| c.get()) {
-        (e.on_change)();
+        (e.on_change)(restore);
     }
 }
 
@@ -1264,22 +1306,25 @@ define_class!(
 
         #[unsafe(method(addBreak:))]
         fn add_break(&self, _sender: Option<&AnyObject>) {
-            let (times, min) = model(|m| {
-                (
-                    m.inspector.as_ref().map(|i| (picker_secs(&i.break_from), picker_secs(&i.break_to))),
-                    m.inspector.as_ref().map_or(0, |i| m.settings.rules(i.date).min_pause),
-                )
+            let times = model(|m| {
+                let i = m.inspector.as_ref()?;
+                Some((picker_secs(&i.break_from)?, picker_secs(&i.break_to)?))
             });
-            match times {
-                Some((Some(from), Some(to))) if to - from >= min => apply(Edit::AddBreak(from, to), true),
-                Some((Some(from), Some(to))) if to > from => show_inspector_error(
-                    Input::Break,
-                    &format!("Eine Pause dauert mindestens {} Min. (siehe Einstellungen).", min / 60),
-                ),
-                Some((Some(_), Some(_))) => {
-                    show_inspector_error(Input::Break, "Das Ende der Pause muss nach ihrem Beginn liegen.")
-                }
-                _ => {}
+            if let Some((from, to)) = times {
+                apply(Edit::AddBreak(from, to), true);
+            }
+        }
+
+        #[unsafe(method(changeBreak:))]
+        fn change_break(&self, sender: Option<&NSButton>) {
+            let Some(index) = sender.map(|b| b.tag() as usize) else { return };
+            let selected = model(|m| {
+                let date = m.inspector.as_ref()?.date;
+                let b = m.day(date)?.breaks.get(index)?;
+                Some((date, Span::new(b.from, b.to)))
+            });
+            if let Some((date, span)) = selected {
+                show_break_dialog(date, span, Some(span), None);
             }
         }
 
@@ -1297,12 +1342,21 @@ define_class!(
                     (picker_secs(&i.work_from), picker_secs(&i.work_to), popup_activity(&i.work_reason).note().to_string())
                 })
             });
-            let min_work = model(|m| m.settings.min_work);
+            let gaps = model(|m| {
+                let date = m.inspector.as_ref()?.date;
+                Some(m.day(date)?.pauses(&m.settings))
+            }).unwrap_or_default();
             match input {
-                Some((Some(from), Some(to), _)) if to > from && shown_len(from, to) < min_work => {
-                    show_inspector_error(Input::Work, &min_work_text(min_work))
-                }
                 Some((Some(from), Some(to), note)) if to > from => {
+                    let min = model(|m| m.settings.min_work);
+                    let span = match work_span(from, to, &gaps, min) {
+                        Ok(span) => span,
+                        Err(text) => {
+                            show_inspector_error(Input::Work, &text);
+                            return;
+                        }
+                    };
+                    let (from, to) = (span.from, span.to);
                     // Kurze Lücken zu benachbarter Arbeit ohne Mac gehören zum neuen Abschnitt.
                     let (span, hint) = model(|m| {
                         let date = m.inspector.as_ref()?.date;
@@ -1326,7 +1380,16 @@ define_class!(
         #[unsafe(method(removeWork:))]
         fn remove_work(&self, sender: Option<&NSButton>) {
             if let Some(b) = sender {
-                apply(Edit::RemoveWork(b.tag() as usize), true);
+                let index = b.tag() as usize;
+                let block = model(|m| {
+                    let date = m.inspector.as_ref()?.date;
+                    Some((date, m.day(date)?.visible_work().get(index)?.span()))
+                });
+                if let Some((date, span)) = block.filter(|_| embedded()) {
+                    week_remove_work(date, span.from, span.to);
+                } else {
+                    apply(Edit::RemoveWork(index), true);
+                }
             }
         }
 
@@ -1513,12 +1576,12 @@ fn cell_view(m: &Model, column: Option<&str>, row: NSInteger) -> Option<Retained
             let is_today = rec.date == today;
             // Ohne Arbeitszeit (z. B. ein Urlaubstag oder ein freier Tag, dessen erfasste Zeit
             // nicht zählt) gibt es weder Beginn noch Ende.
-            let worked = rec.work_secs > 0 || (!day.periods.is_empty() && !day.uncounted());
+            let (start, end) = day.report_bounds(&m.settings);
             let (text, align, secondary) = match col {
                 "date" => (store::fmt_date(rec.date), NSTextAlignment::Left, false),
-                "start" if !worked => ("–".to_string(), NSTextAlignment::Right, true),
-                "end" if !worked => ("–".to_string(), NSTextAlignment::Right, true),
-                "start" => (fmt_clock(rec.first_start), NSTextAlignment::Right, false),
+                "start" if start.is_none() => ("–".to_string(), NSTextAlignment::Right, true),
+                "end" if end.is_none() => ("–".to_string(), NSTextAlignment::Right, true),
+                "start" => (fmt_clock(start.unwrap_or_default()), NSTextAlignment::Right, false),
                 "end" => {
                     if is_today
                         && day.end.is_none()
@@ -1526,7 +1589,7 @@ fn cell_view(m: &Model, column: Option<&str>, row: NSInteger) -> Option<Retained
                     {
                         ("läuft".to_string(), NSTextAlignment::Right, true)
                     } else {
-                        (fmt_clock(rec.last_end), NSTextAlignment::Right, false)
+                        (fmt_clock(end.unwrap_or_default()), NSTextAlignment::Right, false)
                     }
                 }
                 "work" => (store::fmt_hm(rec.shown_work_secs), NSTextAlignment::Right, false),
@@ -1653,7 +1716,7 @@ fn refresh_summary() {
                 (w + r.shown_work_secs, p + r.shown_pause_secs, n + 1, t + st.daily_target(r.date))
             })
         };
-        let (tw, _tp, tn, _) = sum(&|d| d == today);
+        let (tw, _tp, _, _) = sum(&|d| d == today);
         let week_start = today - Duration::days(today.weekday().num_days_from_monday() as i64);
         let (ww, _wp, wn, _) = sum(&|d| d >= week_start && d <= today);
         let (mw, mp, mn, _) = sum(&|d| d.year() == today.year() && d.month() == today.month());
@@ -1662,16 +1725,17 @@ fn refresh_summary() {
         let (wc, wt) = rules::balance(&m.days, week_start, today, today, &st);
         let month_end = month_start(month_start(today) + Duration::days(31)) - Duration::days(1);
         let (mc, mt) = rules::balance(&m.days, month_start(today), month_end, today, &st);
-        let begin = m.day(today).zip(recs.iter().find(|r| r.date == today)).map(|(d, r)| {
+        let begin = m.day(today).and_then(|d| {
+            let at = d.edit_bounds(&st).0?;
             let manual = if d.start.is_some() { " (manuell)" } else { "" };
-            format!("Beginn {} Uhr{manual}", fmt_clock(r.first_start))
+            Some(format!("Beginn {} Uhr{manual}", fmt_clock(at)))
         });
         let today_target = st.day_target(today, m.day(today).and_then(|d| d.absence));
-        let today_detail = match (tn, begin) {
-            (0, _) | (_, None) if today_target > 0 => format!("Soll {}", store::fmt_hm(today_target)),
-            (0, _) | (_, None) => "Kein Arbeitstag".to_string(),
-            (_, Some(b)) if today_target > 0 => format!("{b} · Soll {}", store::fmt_hm(today_target)),
-            (_, Some(b)) => b,
+        let today_detail = match begin {
+            None if today_target > 0 => format!("Soll {}", store::fmt_hm(today_target)),
+            None => "Kein Arbeitstag".to_string(),
+            Some(b) if today_target > 0 => format!("{b} · Soll {}", store::fmt_hm(today_target)),
+            Some(b) => b,
         };
         let avg = |x: i64| if mn > 0 { x / mn as i64 } else { 0 };
         // Je Karte: Wert, Unterzeile und – wo einer steht – der Saldo (farbig): als Wert
@@ -1723,6 +1787,9 @@ fn refresh_summary() {
         Some(Status::Break(since)) => format!("Pause seit {} Uhr", since.format("%H:%M")),
         Some(Status::Away(since, _)) => format!("Ohne Mac seit {} Uhr", since.format("%H:%M")),
         Some(Status::Outside) => "Außerhalb des Arbeitszeitrahmens".to_string(),
+        Some(Status::FreeDay) if model(|m| m.day(today).and_then(|d| d.free_day) == Some(FreeDay::Stopped)) => {
+            "Freier Tag – Erfassung aus".to_string()
+        }
         Some(Status::FreeDay) => "Freier Tag – Erfassung zählt nicht".to_string(),
         Some(Status::Closed) => "Feierabend".to_string(),
         Some(Status::Absent) => "Heute abwesend".to_string(),
@@ -1802,7 +1869,7 @@ fn reload() {
 /// Einstellungen wurden im Fenster „Einstellungen“ geändert.
 fn settings_changed() {
     reload();
-    notify_change();
+    notify_change(None);
 }
 
 // ---------- Inspektor ----------
@@ -1813,6 +1880,7 @@ enum Edit {
     SetStart(Option<i64>),
     SetEnd(Option<i64>),
     AddBreak(i64, i64),
+    ChangeBreak(Span, i64, i64),
     RemoveBreak(usize),
     AddWork(i64, i64, String),
     RemoveWork(usize),
@@ -1833,6 +1901,7 @@ impl Edit {
             Edit::SetStart(_) => "Arbeitsbeginn ändern",
             Edit::SetEnd(_) => "Feierabend ändern",
             Edit::AddBreak(..) => "Pause eintragen",
+            Edit::ChangeBreak(..) => "Pause ändern",
             Edit::RemoveBreak(_) => "Pause entfernen",
             Edit::AddWork(..) => "Arbeit ohne Mac eintragen",
             Edit::RemoveWork(_) | Edit::CutWork(..) => "Arbeit ohne Mac entfernen",
@@ -1848,7 +1917,7 @@ impl Edit {
         match self {
             Edit::SetStart(_) => Some(Input::Start),
             Edit::SetEnd(_) => Some(Input::End),
-            Edit::AddBreak(..) | Edit::RemoveBreak(_) => Some(Input::Break),
+            Edit::AddBreak(..) | Edit::ChangeBreak(..) | Edit::RemoveBreak(_) => Some(Input::Break),
             Edit::AddWork(..) | Edit::RemoveWork(_) | Edit::CutWork(..) => Some(Input::Work),
             Edit::SetAbsence(_) => Some(Input::Absence),
             Edit::SetCounting(_) | Edit::ClearDay => None,
@@ -1876,6 +1945,32 @@ const FUTURE_TEXT: &str =
 const FREE_DAY_ABSENCE: &str = "An freien Tagen (Wochenende, abgewählte Arbeitstage) gibt es kein Soll – eine \
      Abwesenheit lässt sich dort nicht eintragen, eine vorhandene nur entfernen.";
 
+/// Eine vollständige Lücke darf auch unter der Mindestdauer geschlossen werden.
+/// Exakte Sekunden übernehmen, damit kein unsichtbarer Rest stehen bleibt.
+pub(crate) fn work_span(from: i64, to: i64, gaps: &[Span], min: i64) -> Result<Span, String> {
+    if to <= from {
+        return Err("Das Ende muss nach dem Beginn liegen.".into());
+    }
+    if let Some(gap) = gaps.iter().find(|g| g.from / 60 == from / 60 && g.to / 60 == to / 60) {
+        return Ok(*gap);
+    }
+    if shown_len(from, to) < min {
+        return Err(min_work_text(min));
+    }
+    Ok(Span::new(from, to))
+}
+
+/// Für beide Ansichten gilt die Mindestpause vom bearbeiteten Tag.
+fn break_problem(from: i64, to: i64, min: i64) -> Option<String> {
+    if to <= from {
+        Some("Das Ende der Pause muss nach ihrem Beginn liegen.".to_string())
+    } else if to - from < min {
+        Some(format!("Eine Pause dauert mindestens {} Min. (siehe Einstellungen).", min / 60))
+    } else {
+        None
+    }
+}
+
 /// Warum der Tag `d` die Änderung `edit` nicht annimmt (`None`: Sie geht): Zeiten in der
 /// Zukunft (an künftigen Tagen geht nur eine Abwesenheit, heute nichts nach `now`), ein
 /// Arbeitsbeginn nicht vor dem Feierabend (siehe [`crate::day::bounds_in_order`]) oder eine
@@ -1884,7 +1979,7 @@ fn refusal(d: &Day, edit: &Edit, settings: &Settings, now: NaiveDateTime) -> Opt
     let today = now.date();
     let latest = match edit {
         Edit::SetStart(Some(t)) | Edit::SetEnd(Some(t)) => Some(*t),
-        Edit::AddBreak(_, to) | Edit::AddWork(_, to, _) => Some(*to),
+        Edit::AddBreak(_, to) | Edit::ChangeBreak(_, _, to) | Edit::AddWork(_, to, _) => Some(*to),
         _ => None,
     };
     if d.date > today && (latest.is_some() || matches!(edit, Edit::SetCounting(_))) {
@@ -1894,15 +1989,35 @@ fn refusal(d: &Day, edit: &Edit, settings: &Settings, now: NaiveDateTime) -> Opt
     if d.date == today && latest.is_some_and(|t| t > clock) {
         return Some(format!("Zeiten nach jetzt ({} Uhr) lassen sich nicht eintragen.", fmt_clock(clock)));
     }
+    let (start, end) = d.edit_bounds(settings);
     match *edit {
-        Edit::SetStart(Some(s)) if !crate::day::bounds_in_order(Some(s), d.end) => Some(format!(
+        Edit::SetStart(Some(s)) if !crate::day::bounds_in_order(Some(s), end) => Some(format!(
             "Der Arbeitsbeginn muss vor dem Feierabend um {} Uhr liegen.",
-            fmt_clock(d.end.unwrap_or_default())
+            fmt_clock(end.unwrap_or_default())
         )),
-        Edit::SetEnd(Some(e)) if !crate::day::bounds_in_order(d.start, Some(e)) => Some(format!(
+        Edit::SetEnd(Some(e)) if !crate::day::bounds_in_order(start, Some(e)) => Some(format!(
             "Der Feierabend muss nach dem Arbeitsbeginn um {} Uhr liegen.",
-            fmt_clock(d.start.unwrap_or_default())
+            fmt_clock(start.unwrap_or_default())
         )),
+        Edit::AddBreak(from, to) | Edit::ChangeBreak(_, from, to) => {
+            if let Some(problem) = break_problem(from, to, settings.rules(d.date).min_pause) {
+                return Some(problem);
+            }
+            let mut base = d.clone();
+            if let Edit::ChangeBreak(old, ..) = *edit {
+                let Some(i) = break_index(&base, old) else {
+                    return Some("Die Pause wurde inzwischen geändert. Bitte öffne sie erneut.".into());
+                };
+                base.breaks.remove(i);
+            }
+            if base.breaks.iter().any(|b| b.from < to && b.to > from) {
+                return Some("Die Pause überschneidet sich mit einer eingetragenen Pause.".into());
+            }
+            if !base.break_windows(settings, now).iter().any(|w| w.from <= from && to <= w.to) {
+                return Some("Die Pause muss in einem Arbeitsabschnitt liegen. Am Tagesrand bitte Arbeitsbeginn oder Feierabend ändern.".into());
+            }
+            None
+        }
         Edit::SetAbsence(Some(a)) if !settings.is_workday(d.date) && d.absence != Some(a) => {
             Some(FREE_DAY_ABSENCE.to_string())
         }
@@ -1951,7 +2066,7 @@ fn before_first_text(days: &[Day], date: NaiveDate, settings: &Settings, today: 
 fn refuses(d: &Day, edit: &Edit) -> bool {
     let locked = d.locks_entries() && !matches!(edit, Edit::SetAbsence(_) | Edit::ClearDay);
     let uncounted =
-        d.uncounted() && matches!(edit, Edit::SetStart(Some(_)) | Edit::SetEnd(Some(_)) | Edit::AddBreak(..));
+        d.uncounted() && matches!(edit, Edit::SetStart(Some(_)) | Edit::SetEnd(Some(_)) | Edit::AddBreak(..) | Edit::ChangeBreak(..));
     locked || uncounted
 }
 
@@ -1979,10 +2094,12 @@ fn report(date: NaiveDate, e: NotSaved, rebuild: bool) {
     let shown = mode() == Mode::Days && model(|m| m.inspector.as_ref().is_some_and(|i| i.date == date));
     let (title, text) = match e {
         NotSaved::Refused(Some(input), text) if shown => {
-            if rebuild {
-                refresh_inspector(true);
-            } else {
-                reset_bound_pickers();
+            if !matches!(input, Input::Break) {
+                if rebuild {
+                    refresh_inspector(true);
+                } else {
+                    reset_bound_pickers();
+                }
             }
             show_inspector_error(input, &text);
             return;
@@ -2085,6 +2202,12 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
     };
     let now = now();
     let today = date == now.date();
+    // Ein laufender Termin ist in der Datenbank ggf. noch bis zu einer Minute kürzer.
+    // Vor der Änderung den vollständigen Stand sichern, auch für ⌘Z.
+    if today && model(|m| matches!(m.status, Some(Status::Running | Status::Away(..) | Status::Outside))) {
+        notify_change(None);
+    }
+    let status = model(|m| m.status);
     // Die Korrekturen davor und danach, wie sie in der Datenbank stehen.
     let mut change = None;
     let mut rejected = None;
@@ -2096,7 +2219,7 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
             // erfassten Zeiten – Widerrufen muss sie zurückbringen.
             let clears = matches!(edit, Edit::SetAbsence(a) if d.clears_for_absence(a, today));
             let snapshot = if clears || matches!(edit, Edit::ClearDay) { Corrections::whole } else { Corrections::of };
-            let before = snapshot(d);
+            let mut before = snapshot(d);
             rejected = refusal(d, &edit, settings, now);
             let refused = refuses(d, &edit) || rejected.is_some();
             match edit {
@@ -2105,19 +2228,34 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
                 Edit::SetStart(s) => {
                     d.set_start(s);
                 }
+                Edit::SetEnd(Some(at)) if today => {
+                    let pause = status.and_then(|s| s.break_start(date));
+                    match crate::tracker::closing_time(at, pause, d.edit_bounds(settings).0) {
+                        Ok(end) => {
+                            d.set_end(Some(end));
+                        }
+                        Err(why) => rejected = Some(why.text()),
+                    }
+                }
                 Edit::SetEnd(e) => {
                     d.set_end(e);
                 }
                 Edit::AddBreak(from, to) => d.add_break(from, to),
+                Edit::ChangeBreak(old, from, to) => {
+                    if let Some(i) = break_index(d, old) {
+                        d.breaks.remove(i);
+                        d.add_break(from, to);
+                    }
+                }
                 Edit::RemoveBreak(i) => {
                     if i < d.breaks.len() {
                         d.breaks.remove(i);
                     }
                 }
-                Edit::AddWork(from, to, note) => d.add_work(from, to, &note),
+                Edit::AddWork(from, to, ref note) => d.add_work(from, to, note),
                 Edit::RemoveWork(i) => {
-                    if i < d.work.len() {
-                        d.work.remove(i);
+                    if let Some(w) = d.visible_work().get(i) {
+                        d.cut_work(w.from, w.to);
                     }
                 }
                 Edit::CutWork(from, to) => d.cut_work(from, to),
@@ -2135,12 +2273,24 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
                     // Heute an einem freien Tag: Die Erfassung bleibt danach aus, auch wenn
                     // „Heute erfassen“ gewählt war – bis es wieder gewählt ist (sonst ginge sie
                     // sofort weiter, und der Tag wäre gleich wieder da).
-                    let free = d.free_day.filter(|_| today);
                     *d = Day::new(date);
-                    d.free_day = free.map(|_| FreeDay::Stopped);
+                    if today && !settings.is_workday(date) {
+                        d.free_day = Some(FreeDay::Stopped);
+                        before.live = status.filter(|s| matches!(s, Status::Break(_) | Status::Away(..)));
+                    }
                 }
             }
-            change = Some((before, snapshot(d)));
+            let mut after = snapshot(d);
+            if today && matches!(edit, Edit::SetEnd(Some(_))) && !refused && rejected.is_none() {
+                before.live = status.filter(|s| matches!(s, Status::Break(_) | Status::Away(..)));
+            }
+            if today && matches!(edit, Edit::SetStart(_) | Edit::AddBreak(..) | Edit::ChangeBreak(..) | Edit::AddWork(..) | Edit::RemoveBreak(_)) {
+                if let Some(Status::Away(since, activity)) = status.filter(|_| !refused) {
+                    before.live = status;
+                    after.live = Some(Status::Away(d.away_start(since, now, activity.note()), activity));
+                }
+            }
+            change = Some((before, after));
         }))
     });
     match result {
@@ -2156,7 +2306,7 @@ fn store_edit(date: NaiveDate, edit: Edit, rebuild: bool) -> Result<Option<Bound
                     model(|m| m.history.record(Step { name, date, before, after }, !rebuild));
                 }
             }
-            saved(rebuild);
+            saved(rebuild, None);
             if let Some(bound) = cut {
                 show_cut_note(date, bound);
             }
@@ -2196,7 +2346,7 @@ fn refresh_work_list() {
     let state = model(|m| {
         let i = m.inspector.as_ref()?;
         let day = m.day(i.date);
-        Some((i.work_list.clone(), day.map(|d| d.work.clone()).unwrap_or_default(), day.is_some_and(Day::locks_entries)))
+        Some((i.work_list.clone(), day.map(Day::visible_work).unwrap_or_default(), day.is_some_and(Day::locks_entries)))
     });
     if let Some((list, work, locked)) = state {
         fill_work_list(&list, &work, &ui().controller, locked);
@@ -2256,7 +2406,7 @@ fn cut_note_label(text: &str) -> Retained<NSTextField> {
 }
 
 /// Nach dem Speichern: neu einlesen, alles anzeigen und der Menüleisten-App Bescheid geben.
-fn saved(rebuild: bool) {
+fn saved(rebuild: bool, restore: Option<Status>) {
     model(|m| {
         m.load();
         if !rebuild {
@@ -2279,7 +2429,7 @@ fn saved(rebuild: bool) {
         refresh_work_list();
     }
     week_from_model();
-    notify_change();
+    notify_change(restore);
 }
 
 /// „Widerrufen“ bzw. „Wiederholen“ (`redo`): zurücknehmen bzw. wiederholen, was der letzte
@@ -2301,10 +2451,15 @@ fn step_history(redo: bool) {
         (Some(Ok(())), Some(rewind)) => {
             let (name, date) = (step.name, step.date);
             let note = rewind_note(redo, name, date, &rewind);
+            let restore = if !redo && rewind == Rewind::Done && date == now().date() {
+                target.activity_to_restore(done)
+            } else {
+                None
+            };
             if !matches!(rewind, Rewind::Refused(_)) {
                 model(|m| back(m, step));
             }
-            saved(true);
+            saved(true, restore);
             if let Some((title, text)) = note {
                 show_sheet_later(title, text);
             }
@@ -2478,7 +2633,7 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
     };
     let t = now();
     let (settings, warnings) = model(|m| (m.settings.clone(), rules::day_warnings(&m.days, date, &m.settings)));
-    let rec = day.as_ref().and_then(|d| d.record(&settings));
+    let (begin, finish) = day.as_ref().map(|d| d.edit_bounds(&settings)).unwrap_or_default();
     let is_today = date == t.date();
     // Künftiger Tag: nur eine Abwesenheit, keine Zeiten (siehe `refusal`).
     let future = date > t.date();
@@ -2723,14 +2878,12 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
          die Zeit bis zum Entsperren danach mit; was davor erfasst wurde, entfällt. \
          Arbeit ohne Mac vor einem neu festgelegten Beginn entfällt – die letzte Angabe gilt.",
     );
-    let auto = day.as_ref().and_then(|d| d.auto_bounds_in_frame(&settings));
-    // War der Mac auch außerhalb des Rahmens entsperrt, gilt der Wert im Rahmen – dann so benennen.
-    let raw_first = day.as_ref().and_then(|d| d.periods.first()).map(|p| p.from);
-    let raw_last = day.as_ref().and_then(|d| d.periods.last()).map(|p| p.to);
-    let note = |raw: Option<i64>, used: Option<i64>| if raw != used { " im Arbeitszeitrahmen" } else { "" };
-    let (first_in_frame, last_in_frame) = (note(raw_first, auto.map(|a| a.0)), note(raw_last, auto.map(|a| a.1)));
+    let auto = day.as_ref().and_then(|d| d.auto_bounds(&settings));
+    let frame = settings.rules(date).frame_text();
+    let counted_auto = day.as_ref().and_then(|d| d.auto_bounds_in_frame(&settings));
     let manual_start = day.as_ref().and_then(|d| d.start);
-    let start_value = manual_start.or(rec.as_ref().map(|r| r.first_start)).unwrap_or(8 * 3600);
+    let latest_start = finish.map_or(DAY_END - 60, |end| (end - 1).max(0) / 60 * 60);
+    let start_value = manual_start.or(begin).unwrap_or((8 * 3600).min(latest_start));
     let start_check = checkbox("Manuell festlegen", manual_start.is_some(), sel!(startToggled:), target);
     let start_picker = time_picker(date, start_value, sel!(startChanged:), target);
     start_picker.setEnabled(manual_start.is_some() && settable);
@@ -2754,12 +2907,12 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
     let start_note = caption(&match auto {
         _ if future => FUTURE_TEXT.to_string(),
         _ if uncounted => UNCOUNTED_NOTE.to_string(),
-        Some((a, _)) => format!(
-            "Ohne Angabe gilt das erste Entsperren{first_in_frame} um {} Uhr. War der Mac zum Beginn \
-             gesperrt, zählt die Zeit bis zum Entsperren danach mit.",
-            fmt_clock(a)
+        Some((a, _)) if counted_auto.is_some_and(|(first, _)| first > a) => format!(
+            "Erstes Entsperren um {} Uhr. Der Arbeitszeitrahmen beginnt um {} Uhr.",
+            fmt_clock(a), fmt_clock(settings.rules(date).frame_from)
         ),
-        None => "Ohne Angabe gilt das erste Entsperren des Macs im Arbeitszeitrahmen.".to_string(),
+        Some((a, _)) => format!("Erstes Entsperren um {} Uhr. Angerechnet wird nur die Zeit im Rahmen {frame}.", fmt_clock(a)),
+        None => format!("Angerechnet wird nur die Zeit im Rahmen {frame}."),
     });
     stack.addArrangedSubview(&start_cut);
     pin_width(&start_cut, stack, 40.0);
@@ -2801,6 +2954,10 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
         remove.setBordered(false);
         remove.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         remove.setToolTip(Some(&ns("Pause entfernen")));
+        let change = button("Ändern …", sel!(changeBreak:), target);
+        change.setTag(i as isize);
+        change.setEnabled(settable);
+        change.setToolTip(Some(&ns("Beginn oder Ende dieser Pause ändern")));
         remove.setTag(i as isize);
         remove.setEnabled(!locked);
         let spacer = NSView::new(mtm());
@@ -2808,16 +2965,29 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
         row.addArrangedSubview(&times);
         row.addArrangedSubview(&dur);
         row.addArrangedSubview(&spacer);
+        row.addArrangedSubview(&change);
         row.addArrangedSubview(&remove);
         stack.addArrangedSubview(&row);
         pin_width(&row, stack, 40.0);
         last = Retained::into_super(row);
     }
+    if !breaks.is_empty() {
+        let hint = caption("Oben zählt die Summe aller Lücken zwischen angerechneten Arbeitszeiten. Überschneidungen zählen einmal.");
+        stack.addArrangedSubview(&hint);
+        pin_width(&hint, stack, 40.0);
+        last = Retained::into_super(Retained::into_super(hint));
+    }
     stack.setCustomSpacing_afterView(12.0, &last);
     let break_error = inspector_error_label();
     stack.addArrangedSubview(&break_error);
     pin_width(&break_error, stack, 40.0);
-    let (bf, bt) = (12 * 3600, 12 * 3600 + settings.rules(date).min_pause.max(30 * 60));
+    let windows = day.as_ref().map(|d| d.break_windows(&settings, t)).unwrap_or_default();
+    let noon = 12 * 3600;
+    let (bf, bt) = windows.iter().min_by_key(|w| (noon - noon.clamp(w.from, w.to)).abs()).map(|w| {
+        let duration = settings.rules(date).min_pause.max(30 * 60).min(w.len());
+        let from = noon.clamp(w.from, w.to - duration);
+        (from, from + duration)
+    }).unwrap_or((noon, noon + 1800));
     let break_from = time_picker(date, bf, sel!(exportRange:), target);
     let break_to = time_picker(date, bt, sel!(exportRange:), target);
     // Keine Aktion beim Ändern – übernommen wird erst mit „Hinzufügen“.
@@ -2827,7 +2997,12 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
     }
     let add = button("Hinzufügen", sel!(addBreak:), target);
     for c in [&*break_from as &NSControl, &break_to, &add] {
-        c.setEnabled(settable);
+        c.setEnabled(settable && !windows.is_empty());
+    }
+    if settable && windows.is_empty() {
+        let hint = caption("Für eine Pause wird ein ausreichend langer Arbeitsabschnitt benötigt.");
+        stack.addArrangedSubview(&hint);
+        pin_width(&hint, stack, 40.0);
     }
     if future {
         add.setToolTip(Some(&ns(FUTURE_TEXT)));
@@ -2849,7 +3024,7 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
         "Telefonat, Meeting oder Termin bei gesperrtem Mac: Diese Zeiten zählen als Arbeitszeit. \
          Eine Pause in dieser Zeit entfällt.",
     );
-    let work = day.as_ref().map(|d| d.work.clone()).unwrap_or_default();
+    let work = day.as_ref().map(Day::visible_work).unwrap_or_default();
     let work_list = vstack(6.0);
     fill_work_list(&work_list, &work, target, locked);
     stack.addArrangedSubview(&work_list);
@@ -2899,11 +3074,16 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
          Arbeit ohne Mac nach einem neu festgelegten Feierabend entfällt – die letzte Angabe gilt.",
     );
     let manual_end = day.as_ref().and_then(|d| d.end);
+    let earliest_end = begin.map_or(0, |start| (start / 60 * 60 + 60).min(DAY_END - 60));
     let end_value = manual_end
-        .or(rec.as_ref().map(|r| r.last_end))
-        .unwrap_or(if is_today { secs_of(t.time()) } else { 17 * 3600 });
+        .or(finish)
+        .unwrap_or(if is_today { secs_of(t.time()) } else { (17 * 3600).max(earliest_end) });
     let end_check = checkbox("Manuell festlegen", manual_end.is_some(), sel!(endToggled:), target);
     let end_picker = time_picker(date, end_value, sel!(endChanged:), target);
+    let pause = model(|m| m.status.and_then(|s| s.break_start(date))).filter(|_| is_today);
+    if let Some(since) = pause {
+        limit_time_field(&end_picker, date, since);
+    }
     end_picker.setEnabled(manual_end.is_some() && settable);
     end_check.setEnabled(settable || (!locked && manual_end.is_some()));
     if future {
@@ -2922,15 +3102,15 @@ fn build_inspector(ui: &Ui, selected: Option<NaiveDate>, day: Option<Day>) {
     let end_note = caption(&match auto {
         _ if future => FUTURE_TEXT.to_string(),
         _ if uncounted => UNCOUNTED_NOTE.to_string(),
-        Some(_) if is_today && manual_end.is_none() => {
-            "Ohne Angabe gilt das letzte Sperren. Mit Feierabend wird heute nichts mehr erfasst.".to_string()
-        }
-        Some((_, a)) => format!(
-            "Ohne Angabe gilt das letzte Sperren{last_in_frame} um {} Uhr. War der Mac zum Feierabend \
-             gesperrt, zählt die Zeit seit dem Sperren davor mit.",
-            fmt_clock(a)
+        _ if pause.is_some() => format!(
+            "Während der Unterbrechung ist der späteste Feierabend um {} Uhr.",
+            fmt_clock(pause.unwrap_or_default())
         ),
-        None => "Ohne Angabe gilt das letzte Sperren des Macs im Arbeitszeitrahmen.".to_string(),
+        Some(_) if is_today && manual_end.is_none() => {
+            "Ohne Angabe gilt das letzte Sperren. Nach Feierabend wird weiter aufgezeichnet, aber nicht mehr gezählt.".to_string()
+        }
+        Some((_, a)) => format!("Letztes Sperren um {} Uhr. Angerechnet wird nur die Zeit im Rahmen {frame}.", fmt_clock(a)),
+        None => format!("Angerechnet wird nur die Zeit im Rahmen {frame}."),
     });
     stack.addArrangedSubview(&end_cut);
     pin_width(&end_cut, stack, 40.0);
@@ -3038,7 +3218,22 @@ fn confirm_clear_day(date: NaiveDate) {
     let alert = NSAlert::new(mtm());
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&ns(&format!("Alle Einträge vom {} löschen?", fmt_date_long(date))));
-    alert.setInformativeText(&ns(&clear_day_text(&day, date == now().date())));
+    let (status, free) = model(|m| (m.status, !m.settings.is_workday(date)));
+    let today = date == now().date();
+    let mut text = clear_day_text(&day, today, free);
+    if today && free {
+        let detail = match status {
+            Some(Status::Away(since, activity)) => Some(format!(
+                "„{}“ seit {} Uhr wird beendet und gelöscht.", activity.label(), since.format("%H:%M")
+            )),
+            Some(Status::Break(_)) => Some("Die laufende Unterbrechung endet.".to_string()),
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            text = format!("{detail} {text}");
+        }
+    }
+    alert.setInformativeText(&ns(&text));
     let delete = alert.addButtonWithTitle(&ns("Löschen"));
     delete.setHasDestructiveAction(true);
     // Return bestätigt nicht versehentlich: Standard ist „Abbrechen“.
@@ -3060,7 +3255,7 @@ fn confirm_clear_day(date: NaiveDate) {
 }
 
 /// Erklärung im Sheet „Alle Einträge löschen“: was an diesem Tag wegfällt.
-fn clear_day_text(day: &Day, is_today: bool) -> String {
+fn clear_day_text(day: &Day, is_today: bool, free: bool) -> String {
     let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
     let mut parts = Vec::new();
     if !day.periods.is_empty() {
@@ -3087,7 +3282,7 @@ fn clear_day_text(day: &Day, is_today: bool) -> String {
         None => "nichts".to_string(),
     };
     let mut text = format!("Das betrifft {list}.");
-    if is_today && day.free_day.is_some() {
+    if is_today && free {
         text.push_str(" Die automatische Erfassung bleibt heute aus, bis im Menü „Heute erfassen“ gewählt ist.");
     } else if is_today {
         text.push_str(" Die automatische Erfassung läuft danach ab jetzt weiter.");
@@ -3322,6 +3517,7 @@ fn model_snapshot() -> week_view::Snapshot {
         settings: m.settings.clone(),
         now: now(),
         running: matches!(m.status, Some(Status::Running | Status::Away(..))),
+        pause: m.status.and_then(|s| s.break_start(now().date())),
     })
 }
 
@@ -3336,28 +3532,84 @@ fn week_add_work(date: NaiveDate, from: i64, to: i64, activity: Activity) {
     if locked(date) {
         return;
     }
-    let edit = Edit::AddWork(from, to, activity.note().to_string());
-    match EMBED.with(|c| c.get()) {
-        Some(e) => {
-            // Dieselben Prüfungen wie beim Speichern im Fenster (siehe `save`).
-            let (refused, first) = model(|m| {
-                let day = m.day(date).cloned().unwrap_or_else(|| Day::new(date));
-                (refusal(&day, &edit, &m.settings, now()), before_first_text(&m.days, date, &m.settings, now().date()))
-            });
-            let name = edit.name();
-            let proceed = move || via_menubar(name, date, || (e.add_work)(date, from, to, activity));
-            match (refused, first) {
-                (Some(text), _) => report(date, NotSaved::Refused(None, text), true),
-                (None, Some(text)) => confirm_before_first(date, text, std::rc::Rc::new(proceed)),
-                (None, None) => proceed(),
-            }
-        }
-        None => {
-            if let Err(e) = save(date, edit, true) {
-                report(date, e, true);
+    if let Err(e) = save(date, Edit::AddWork(from, to, activity.note().to_string()), true) {
+        report(date, e, true);
+    }
+}
+
+fn break_index(day: &Day, span: Span) -> Option<usize> {
+    day.breaks.iter().position(|b| (b.from, b.to) == (span.from, span.to))
+}
+
+fn week_break(date: NaiveDate, action: week_view::BreakAction) {
+    match action {
+        week_view::BreakAction::Add(span) => show_break_dialog(date, span, None, None),
+        week_view::BreakAction::Edit(span) => show_break_dialog(date, span, Some(span), None),
+        week_view::BreakAction::Remove(span) => {
+            let index = model(|m| break_index(m.day(date)?, span));
+            if let Some(i) = index {
+                if let Err(e) = save(date, Edit::RemoveBreak(i), true) {
+                    report(date, e, true);
+                }
             }
         }
     }
+}
+
+/// Die Uhrzeiten lassen sich wie im Inspektor anpassen. Ungültige Eingaben bleiben
+/// beim erneuten Anzeigen erhalten, damit nur das betroffene Feld zu ändern ist.
+fn show_break_dialog(date: NaiveDate, span: Span, original: Option<Span>, error: Option<&str>) {
+    let window = ui().window;
+    if window.attachedSheet().is_some() {
+        return;
+    }
+    let min = model(|m| m.settings.rules(date).min_pause);
+    let from = time_field(date, span.from);
+    let to = time_field(date, span.to);
+    let row = hstack(6.0);
+    row.addArrangedSubview(&label("Von"));
+    row.addArrangedSubview(&from);
+    row.addArrangedSubview(&label("bis"));
+    row.addArrangedSubview(&to);
+    let stack = vstack(8.0);
+    if let Some(text) = error {
+        let problem = caption(text);
+        problem.setTextColor(Some(&NSColor::systemRedColor()));
+        problem.setPreferredMaxLayoutWidth(row.fittingSize().width);
+        stack.addArrangedSubview(&problem);
+    }
+    stack.addArrangedSubview(&row);
+    stack.setFrameSize(stack.fittingSize());
+    let alert = NSAlert::new(mtm());
+    alert.setMessageText(&ns(if original.is_some() { "Pause ändern" } else { "Pause eintragen" }));
+    alert.setInformativeText(&ns(&format!(
+        "{} · mindestens {} Min.\nWährend der Pause ruht die Arbeit. Beim Entfernen gilt wieder die ursprüngliche Tätigkeit.",
+        fmt_date_long(date), min / 60
+    )));
+    alert.addButtonWithTitle(&ns(if original.is_some() { "Übernehmen" } else { "Hinzufügen" }));
+    alert.addButtonWithTitle(&ns("Abbrechen")).setKeyEquivalent(&ns("\u{1b}"));
+    alert.setAccessoryView(Some(&stack));
+    alert.layout();
+    alert.window().setInitialFirstResponder(Some(&from));
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        if response != NSAlertFirstButtonReturn {
+            return;
+        }
+        let (Some(f), Some(t)) = (picker_secs(&from), picker_secs(&to)) else { return };
+        if original.is_some_and(|sp| sp.from / 60 == f / 60 && sp.to / 60 == t / 60) {
+            return;
+        }
+        let edit = original.map_or(Edit::AddBreak(f, t), |old| Edit::ChangeBreak(old, f, t));
+        match save(date, edit, true) {
+            Err(NotSaved::Refused(_, text)) => {
+                let block = RcBlock::new(move |_timer| show_break_dialog(date, Span::new(f, t), original, Some(&text)));
+                unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.0, false, &block) };
+            }
+            Err(e) => report(date, e, true),
+            Ok(_) => {}
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
 }
 
 /// Freier Tag aus der Wochenansicht: Die erfasste Zeit zählt (oder nicht mehr) – direkt in
@@ -3841,7 +4093,7 @@ fn confirm_import(path: PathBuf) {
             Some(Ok(backup)) => {
                 // Widerrufen bezöge sich auf den Stand vor dem Import.
                 model(|m| m.history = History::default());
-                saved(true);
+                saved(true, None);
                 let imported = plural(days.len(), "Tag", "Tage");
                 let text = match backup.as_deref().and_then(|p| p.file_name()) {
                     Some(file) => format!(
@@ -4314,10 +4566,7 @@ fn tick() {
         let embedded = embedded();
         let changed = model(|m| {
             let db_changed = m.db.as_mut().is_some_and(|db| db.changed_externally());
-            let status_changed = !embedded && {
-                let status = store::read_status();
-                std::mem::replace(&mut m.status, status) != status
-            };
+            let status_changed = !embedded && m.update_status(store::read_status());
             db_changed || status_changed
         });
         if changed || n.is_multiple_of(30) {
@@ -4421,6 +4670,7 @@ pub fn show(status: Status, embed: Embed) {
         Some(week_set_absence),
         Some(confirm_clear_day),
         Some(week_set_counting),
+        Some(week_break),
     );
     week_view::set_open_day(Some(open_day));
     week_view::set_selection(Some(week_view::Selection { get: selected_day, set: select_day }));
@@ -4462,7 +4712,7 @@ pub fn set_status(status: Status) {
     if !is_open() {
         return;
     }
-    if model(|m| m.status.replace(status) != Some(status)) {
+    if model(|m| m.update_status(Some(status))) {
         reload();
     }
 }
@@ -4509,7 +4759,7 @@ pub fn run(screenshot: Option<PathBuf>, week: bool) -> Result<(), String> {
     let ui = build(shot);
     if shot {
         // Bildschirmfotos nur zum Ansehen.
-        week_view::set_actions(None, None, None, None, None, None);
+        week_view::set_actions(None, None, None, None, None, None, None);
     } else {
         week_view::set_actions(
             Some(week_add_work),
@@ -4518,6 +4768,7 @@ pub fn run(screenshot: Option<PathBuf>, week: bool) -> Result<(), String> {
             Some(week_set_absence),
             Some(confirm_clear_day),
             Some(week_set_counting),
+            Some(week_break),
         );
         week_view::set_open_day(Some(open_day));
     }
@@ -4605,6 +4856,139 @@ mod tests {
         let before = rules_footer(&s, Some(date(13)), today);
         assert_eq!(before, format!("Regeln am 13.11.2026: {}", rules::WorkRules::DEFAULT.summary()));
         assert!(before.contains("39 Std./Woche"), "{before}");
+    }
+
+    #[test]
+    fn actual_bounds_and_counted_hours_are_distinct() {
+        let s = Settings::default();
+        let now = at_time(18, 12, 0);
+        let mut d = Day::new(date(17));
+        d.add_period(hm(8, 0), hm(17, 0));
+        let check = |day: &Day, edit| refusal(day, &edit, &s, now);
+        assert!(check(&d, Edit::SetStart(Some(hm(18, 0)))).is_some());
+        assert!(check(&d, Edit::SetEnd(Some(hm(7, 0)))).is_some());
+        assert!(check(&d, Edit::SetStart(Some(hm(16, 59)))).is_none());
+        assert!(check(&d, Edit::SetStart(Some(hm(6, 30)))).is_none());
+        assert!(check(&d, Edit::SetEnd(Some(hm(22, 30)))).is_none());
+        d.set_start(Some(hm(6, 30)));
+        d.set_end(Some(hm(22, 30)));
+        assert_eq!(d.edit_bounds(&s), (d.start, d.end));
+        let r = d.record(&s).unwrap();
+        assert_eq!((r.first_start, r.last_end, r.shown_work_secs), (hm(7, 0), hm(22, 0), hm(15, 0)));
+    }
+
+    #[test]
+    fn pauses_need_work_on_both_sides_and_can_be_moved() {
+        let s = Settings::default();
+        let now = at_time(18, 13, 0);
+        let mut d = Day::new(date(17));
+        let check = |day: &Day, edit| refusal(day, &edit, &s, now);
+        assert!(check(&d, Edit::AddBreak(hm(9, 0), hm(9, 15))).is_some());
+        d.add_period(hm(6, 0), hm(17, 0));
+        d.add_break(hm(12, 0), hm(12, 30));
+        for (start, end) in [(hm(6, 0), hm(6, 30)), (hm(12, 15), hm(12, 45)),
+                             (hm(16, 30), hm(17, 0)), (hm(18, 0), hm(18, 30))] {
+            assert!(check(&d, Edit::AddBreak(start, end)).is_some());
+        }
+        let old = Span::new(hm(12, 0), hm(12, 30));
+        assert_eq!(check(&d, Edit::ChangeBreak(old, hm(12, 15), hm(12, 45))), None);
+        assert_eq!(check(&d, Edit::AddBreak(hm(6, 15), hm(6, 30))), None);
+        assert_eq!(work_span(old.from, old.to, &[old], hm(1, 0)), Ok(old));
+        assert!(work_span(old.from, old.to, &[], hm(1, 0)).is_err());
+    }
+
+    #[test]
+    fn undo_close_restores_break_or_meeting_and_redo_closes_again() {
+        use crate::tracker::Tracker;
+        let since = at_time(16, 12, 0);
+        let now = at_time(16, 13, 0);
+        let later = at_time(16, 13, 10);
+        for live in [Status::Break(since), Status::Away(since, Activity::Meeting)] {
+            let mut d = Day::new(date(16));
+            d.add_period(hm(8, 0), hm(12, 0));
+            let mut t = Tracker::new(vec![d], Settings::default());
+            t.resume_activity(Some(live), now, false);
+            let mut d = t.snapshot(now).remove(0);
+            let before = Corrections { live: Some(live), ..Corrections::of(&d) };
+            let end = crate::tracker::closing_time(hm(13, 0), live.break_start(d.date), d.start).unwrap();
+            d.set_end(Some(end));
+            let after = Corrections::of(&d);
+            t.replace_days(vec![d.clone()], Settings::default(), now);
+            assert_eq!(t.status(now), Status::Closed);
+            assert_eq!(Corrections::rewind(&mut d, &after, &before), Rewind::Done);
+            t.replace_days(vec![d], Settings::default(), now);
+            t.resume_activity(before.activity_to_restore(&after), now, false);
+            assert_eq!(t.status(later), live);
+            let mut d = t.snapshot(later).remove(0);
+            assert_eq!(Corrections::rewind(&mut d, &before, &after), Rewind::Done);
+            t.replace_days(vec![d], Settings::default(), later);
+            assert_eq!(t.status(later), Status::Closed);
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_a_growing_meeting() {
+        use crate::tracker::Tracker;
+        for (pause, until) in [(true, (12, 45)), (false, (12, 45)), (true, (13, 0)), (false, (13, 0))] {
+            let from = at_time(16, until.0, until.1);
+            let start = secs_of(from.time());
+            let mut day = Day::new(date(16));
+            day.add_work(hm(12, 0), hm(13, 0), "Meeting");
+            let mut t = Tracker::new(vec![day.clone()], Settings::default());
+            let ongoing = Status::Away(at_time(16, 12, 0), Activity::Meeting);
+            t.resume_activity(Some(ongoing), at_time(16, 13, 0), false);
+            let before = Corrections { live: Some(ongoing), ..Corrections::of(&day) };
+            if pause {
+                day.add_break(hm(12, 15), start);
+            } else {
+                day.set_start(Some(start));
+            }
+            let after = Corrections {
+                live: Some(Status::Away(from, Activity::Meeting)),
+                ..Corrections::of(&day)
+            };
+            t.replace_days(vec![day], Settings::default(), at_time(16, 13, 0));
+            let later = at_time(16, 13, 10);
+            let mut grown = t.snapshot(later).remove(0);
+            t.replace_days(vec![grown.clone()], Settings::default(), later);
+            assert_eq!(Corrections::rewind(&mut grown, &after, &before), Rewind::Done);
+            t.replace_days(vec![grown.clone()], Settings::default(), later);
+            assert_eq!(t.status(later), ongoing);
+            assert_eq!(t.today(later).work_secs, hm(1, 10));
+            assert_eq!(Corrections::rewind(&mut grown, &before, &after), Rewind::Done);
+            t.replace_days(vec![grown], Settings::default(), later);
+            assert_eq!(t.status(later), Status::Away(from, Activity::Meeting));
+            assert_eq!(t.today(later).work_secs, hm(13, 10) - start + if pause { hm(0, 15) } else { 0 });
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_clearing_an_active_free_day() {
+        use crate::tracker::Tracker;
+        let since = at_time(21, 11, 0);
+        let later = at_time(21, 12, 5);
+        for live in [Status::Away(since, Activity::Meeting), Status::Break(since)] {
+            let mut day = Day::new(since.date());
+            day.free_day = Some(FreeDay::Counted);
+            day.add_period(hm(9, 0), hm(11, 0));
+            if matches!(live, Status::Away(..)) {
+                day.add_work(hm(11, 0), hm(12, 0), "Meeting");
+            }
+            let before = Corrections { live: Some(live), ..Corrections::whole(&day) };
+            let mut empty = Day::new(since.date());
+            empty.free_day = Some(FreeDay::Stopped);
+            let after = Corrections::whole(&empty);
+            let mut t = Tracker::new(vec![empty.clone()], Settings::default());
+            t.resume_activity(Some(live), later, false);
+            assert_eq!(t.status(later), Status::FreeDay);
+            assert_eq!(Corrections::rewind(&mut empty, &after, &before), Rewind::Done);
+            t.replace_days(vec![empty], Settings::default(), later);
+            t.resume_activity(before.live, later, false);
+            assert_eq!(t.status(later), live);
+            let mut current = t.snapshot(later).remove(0);
+            assert_eq!(Corrections::rewind(&mut current, &before, &after), Rewind::Done);
+            assert_eq!(Corrections::whole(&current), after);
+        }
     }
 
     #[test]
@@ -4736,6 +5120,9 @@ mod tests {
         assert!(refusal(&day, &Edit::SetEnd(Some(hm(10, 1))), &s, now).unwrap().contains("nach jetzt (10:00 Uhr)"));
         assert!(refusal(&day, &Edit::AddWork(hm(9, 0), hm(11, 0), String::new()), &s, now).is_some());
         assert_eq!(refusal(&day, &Edit::SetEnd(Some(hm(10, 0))), &s, now), None);
+        assert!(refusal(&day, &Edit::AddBreak(hm(9, 0), hm(9, 14)), &s, now).is_some());
+        assert!(refusal(&day, &Edit::AddBreak(hm(9, 0), hm(9, 0)), &s, now).is_some());
+        assert_eq!(refusal(&day, &Edit::AddBreak(hm(9, 0), hm(9, 15)), &s, now), None);
         // Künftige Tage: nur die Abwesenheit (und Entfernen).
         let tomorrow = Day::new(date(19));
         for edit in [
@@ -4844,13 +5231,13 @@ mod tests {
         let mut day = Day::new(date(17));
         day.add_period(8 * 3600, 12 * 3600);
         day.add_period(13 * 3600, 17 * 3600);
-        assert_eq!(clear_day_text(&day, false), "Das betrifft 2 automatisch erfasste Zeiten. ⌘Z nimmt das zurück.");
+        assert_eq!(clear_day_text(&day, false, false), "Das betrifft 2 automatisch erfasste Zeiten. ⌘Z nimmt das zurück.");
         day.start = Some(7 * 3600);
         day.add_break(10 * 3600, 10 * 3600 + 1800);
         day.add_work(12 * 3600, 13 * 3600, "Meeting");
         day.absence = Some(Absence::new(AbsenceKind::Vacation, true));
         assert_eq!(
-            clear_day_text(&day, true),
+            clear_day_text(&day, true, false),
             "Das betrifft 2 automatisch erfasste Zeiten, den festgelegten Arbeitsbeginn, 1 eingetragene Pause, \
              1 Eintrag Arbeit ohne Mac und die Abwesenheit „Urlaub (halber Tag)“. \
              Die automatische Erfassung läuft danach ab jetzt weiter. ⌘Z nimmt das zurück."
@@ -4860,14 +5247,14 @@ mod tests {
         sat.add_period(10 * 3600, 12 * 3600);
         sat.free_day = Some(FreeDay::Uncounted);
         assert_eq!(
-            clear_day_text(&sat, true),
+            clear_day_text(&sat, true, true),
             "Das betrifft 1 automatisch erfasste Zeit. Die automatische Erfassung bleibt heute aus, bis im \
              Menü „Heute erfassen“ gewählt ist. ⌘Z nimmt das zurück."
         );
         // Auch mit „Heute erfassen“: Der Haken fällt mit weg.
         sat.free_day = Some(FreeDay::Counted);
-        assert!(clear_day_text(&sat, true).contains("bleibt heute aus"));
-        assert!(clear_day_text(&sat, false).ends_with("Das betrifft 1 automatisch erfasste Zeit. ⌘Z nimmt das zurück."));
+        assert!(clear_day_text(&sat, true, true).contains("bleibt heute aus"));
+        assert!(clear_day_text(&sat, false, true).ends_with("Das betrifft 1 automatisch erfasste Zeit. ⌘Z nimmt das zurück."));
     }
 
     #[test]

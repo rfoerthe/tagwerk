@@ -535,6 +535,18 @@ fn load_between(conn: &Connection, from: &str, to: &str) -> Result<Vec<Day>> {
     }
 
     let mut stmt = conn.prepare(
+        "SELECT date, from_s, to_s, note FROM work_blocks WHERE date BETWEEN ?1 AND ?2 ORDER BY date, idx",
+    )?;
+    let rows = stmt.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    for row in rows {
+        let (date, f, t, note): (String, i64, i64, String) = row?;
+        if let Some(date) = parse(date) {
+            day::day_mut(&mut days, date).add_work(f, t, &note);
+        }
+    }
+
+    // Erst die Tätigkeiten, dann die darüberliegenden Pausen laden (wie beim Markdown-Import).
+    let mut stmt = conn.prepare(
         "SELECT date, from_s, to_s FROM breaks WHERE date BETWEEN ?1 AND ?2 ORDER BY date, idx",
     )?;
     let rows = stmt.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
@@ -543,17 +555,6 @@ fn load_between(conn: &Connection, from: &str, to: &str) -> Result<Vec<Day>> {
         // Offene Mittagspausen früherer Versionen: Pausen ergeben sich jetzt aus den Sperrzeiten.
         if let (Some(date), Some(t)) = (parse(date), t) {
             day::day_mut(&mut days, date).breaks.push(Break { from: f, to: t.max(f) });
-        }
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT date, from_s, to_s, note FROM work_blocks WHERE date BETWEEN ?1 AND ?2 ORDER BY date, idx",
-    )?;
-    let rows = stmt.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    for row in rows {
-        let (date, f, t, note): (String, i64, i64, String) = row?;
-        if let Some(date) = parse(date) {
-            day::day_mut(&mut days, date).add_work(f, t, &note);
         }
     }
 
@@ -1001,8 +1002,8 @@ pub fn target_note(settings: &Settings, from: NaiveDate, to: NaiveDate, today: N
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReportDay {
     pub date: NaiveDate,
-    pub first_start: i64,
-    pub last_end: i64,
+    pub first_start: Option<i64>,
+    pub last_end: Option<i64>,
     pub work: i64,
     pub pause: i64,
     /// Arbeitszeit, die in den Saldo eingeht (siehe [`Settings::counted_work`]; an einem freien
@@ -1034,10 +1035,11 @@ impl Report {
             .filter(|d| d.date >= from && d.date <= to)
             .filter_map(|d| {
                 let r = d.record(settings)?;
+                let (first_start, last_end) = d.report_bounds(settings);
                 Some(ReportDay {
                     date: r.date,
-                    first_start: r.first_start,
-                    last_end: r.last_end,
+                    first_start,
+                    last_end,
                     work: r.shown_work_secs,
                     pause: r.shown_pause_secs,
                     counted: settings.counted_work(d.date, r.shown_work_secs),
@@ -1051,8 +1053,8 @@ impl Report {
         // Arbeitstage ohne Eintrag: keine Arbeitszeit, aber das Soll.
         rows.extend(rules::missing_workdays(days, from, to, today, settings).into_iter().map(|date| ReportDay {
             date,
-            first_start: 0,
-            last_end: 0,
+            first_start: None,
+            last_end: None,
             work: 0,
             pause: 0,
             counted: 0,
@@ -1116,8 +1118,7 @@ pub fn export_csv(report: &Report) -> String {
     );
     for d in &report.days {
         let balance = d.balance();
-        // Ohne Arbeitszeit (z. B. ein Urlaubstag) gibt es weder Beginn noch Ende.
-        let clock = |t: i64| if d.work > 0 { fmt_clock(t) } else { String::new() };
+        let clock = |t: Option<i64>| t.map(fmt_clock).unwrap_or_default();
         let cells = [
             fmt_date_short(d.date),
             weekday_short(d.date).to_string(),
@@ -1168,9 +1169,10 @@ pub fn export_markdown(
     };
     s.push_str(&format!(
         "Exportiert am {} um {} Uhr. Arbeitszeit = Zeit, in der der Mac entsperrt war, verrechnet \
-         mit den manuellen Korrekturen; Sperren {pause} zählen als Arbeitszeit. Gezählt wird \
-         nur im Arbeitszeitrahmen{frame}. Pausenzeit = Zeit zwischen Beginn und Ende, in der nicht \
-         gearbeitet wurde. Der Saldo rechnet wie das Fenster „Aufzeichnungen“ mit den Uhrzeiten \
+         mit den manuellen Korrekturen. Sperren {pause} zählen als Arbeitszeit. Beginn und Ende \
+         zeigen die tatsächlichen Uhrzeiten. Für die Arbeitszeit und die Pausen zwischen den \
+         angerechneten Abschnitten zählt nur die Zeit im Arbeitszeitrahmen{frame}. \
+         Der Saldo rechnet wie das Fenster „Aufzeichnungen“ mit den Uhrzeiten \
          in ganzen Minuten.\n\n",
         fmt_date_short(now.date()),
         now.format("%H:%M"),
@@ -1217,11 +1219,13 @@ pub fn export_markdown(
         if r.work_secs > 0 {
             count += 1;
         }
+        let (first, last) = d.report_bounds(settings);
+        let clock = |at: Option<i64>| at.map_or_else(|| "–".to_string(), fmt_clock_s);
         s.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             fmt_date(r.date),
-            fmt_clock_s(r.first_start.min(DAY_END - 1)),
-            fmt_clock_s(r.last_end.min(DAY_END - 1)),
+            clock(first),
+            clock(last),
             fmt_hms(r.work_secs),
             fmt_hms(r.pause_secs()),
             day_balance.map_or("–".to_string(), rules::fmt_balance),
@@ -1261,19 +1265,19 @@ pub fn export_markdown(
         if let Some(st) = d.start {
             s.push_str(&format!("| {date} | {KIND_START} | {} | – | |\n", fmt_clock_s(st)));
         }
-        for b in &d.breaks {
-            s.push_str(&format!(
-                "| {date} | {KIND_BREAK} | {} | {} | |\n",
-                fmt_clock_s(b.from),
-                fmt_clock_s(b.to)
-            ));
-        }
         for w in &d.work {
             s.push_str(&format!(
                 "| {date} | {KIND_WORK} | {} | {} | {} |\n",
                 fmt_clock_s(w.from),
                 fmt_clock_s(w.to),
                 w.note.replace('|', "/").replace('\n', " ")
+            ));
+        }
+        for b in &d.breaks {
+            s.push_str(&format!(
+                "| {date} | {KIND_BREAK} | {} | {} | |\n",
+                fmt_clock_s(b.from),
+                fmt_clock_s(b.to)
             ));
         }
         if let Some(e) = d.end {
@@ -1324,6 +1328,14 @@ pub enum Status {
 const STATUS_TIME: &str = "%Y-%m-%dT%H:%M:%S";
 
 impl Status {
+    /// Während „Arbeit unterbrechen“ ist der Pausenbeginn der späteste Feierabend.
+    pub fn break_start(self, date: NaiveDate) -> Option<i64> {
+        match self {
+            Self::Break(since) if since.date() == date => Some(day::secs_of(since.time())),
+            _ => None,
+        }
+    }
+
     fn to_line(self) -> String {
         match self {
             Status::Running => "running".into(),
@@ -1430,6 +1442,25 @@ mod tests {
         short_lock.add_period(h(8, 0), h(9, 30));
         short_lock.add_period(h(9, 40), h(10, 0)); // 10 Min. gesperrt: zählt als Arbeit
         vec![d, short_lock]
+    }
+
+    #[test]
+    fn pause_preserves_meeting_across_database_and_markdown() {
+        let dir = temp_dir("pause-meeting");
+        let mut db = Db::open_in(&dir).unwrap();
+        let mut d = Day::new(date(16));
+        d.add_work(h(12, 0), h(13, 0), "Meeting");
+        d.add_break(h(12, 15), h(12, 45));
+        let days = vec![d];
+        db.save_days(&days, &[], now()).unwrap();
+        let md = export_markdown(&days, date(16), date(16), now(), &st());
+        for mut restored in [db.load().unwrap(), parse_file(&md)] {
+            assert_eq!(restored, days);
+            assert_eq!(restored[0].visible_work().len(), 2);
+            restored[0].breaks.clear();
+            assert_eq!(restored[0].record(&st()).unwrap().work_secs, h(1, 0));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1644,6 +1675,22 @@ mod tests {
         assert!(md.contains("| Di, 17.11.2026 | – | – | 00:00:00 | 00:00:00 | −7:48 h |"), "{md}");
         assert!(md.contains("| **Summe: 1 Arbeitstag** | | | **04:00:00** | **00:00:00** | **−15:30 h** |"), "{md}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_show_actual_bounds_and_only_credit_work_in_frame() {
+        let mut day = Day::new(date(16));
+        day.add_period(h(6, 30), h(8, 0));
+        let mut early = Day::new(date(17));
+        early.add_period(h(5, 0), h(6, 0));
+        let days = [day, early];
+        let report = Report::new(&days, date(16), date(17), date(17), &st());
+        let csv = export_csv(&report);
+        assert!(csv.contains(";06:30;08:00;1:00;"), "{csv}");
+        assert!(csv.contains(";05:00;06:00;0:00;"), "{csv}");
+        let md = export_markdown(&days, date(16), date(17), now(), &st());
+        assert!(md.contains("| 06:30:00 | 08:00:00 | 01:00:00 |"), "{md}");
+        assert!(md.contains("| 05:00:00 | 06:00:00 | 00:00:00 |"), "{md}");
     }
 
     #[test]

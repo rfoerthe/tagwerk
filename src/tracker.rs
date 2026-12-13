@@ -73,9 +73,6 @@ pub enum Refused {
     StartNotBeforeEnd(i64),
     /// Der Feierabend läge nicht nach dem manuellen Arbeitsbeginn (um diese Uhrzeit).
     EndNotAfterStart(i64),
-    /// Der Feierabend läge vor dem Arbeitszeitrahmen (er beginnt um diese Uhrzeit): Heute
-    /// zählte dann nichts – gemeint ist der Abend davor, und der ist mit dem Rahmen zu Ende.
-    EndBeforeFrame(i64),
 }
 
 impl Refused {
@@ -88,11 +85,6 @@ impl Refused {
             Refused::EndNotAfterStart(start) => {
                 format!("Der Feierabend muss nach dem Arbeitsbeginn um {} Uhr liegen.", day::fmt_clock(start))
             }
-            Refused::EndBeforeFrame(from) => format!(
-                "Vor {} Uhr zählt heute noch nichts – der Arbeitszeitrahmen beginnt erst dann. Der \
-                 gestrige Tag ist mit seinem Rahmen schon zu Ende.",
-                day::fmt_clock(from)
-            ),
         }
     }
 }
@@ -123,6 +115,16 @@ pub struct TodayInfo {
 
 fn secs(t: NaiveDateTime) -> i64 {
     day::secs_of(t.time())
+}
+
+/// Gemeinsame Prüfung für das Menü und die Korrekturen von heute. Erst die
+/// laufende Pause berücksichtigen, dann den tatsächlich gespeicherten Wert prüfen.
+pub fn closing_time(at: i64, pause: Option<i64>, start: Option<i64>) -> Result<i64, Refused> {
+    let at = pause.map_or(at, |since| at.min(since));
+    if let Some(start) = start.filter(|s| !day::bounds_in_order(Some(*s), Some(at))) {
+        return Err(Refused::EndNotAfterStart(start));
+    }
+    Ok(at)
 }
 
 impl Tracker {
@@ -160,8 +162,35 @@ impl Tracker {
         self.running_since.is_some() && self.stop(now, PauseReason::Break)
     }
 
+    /// Nach dem App-Start oder dem Widerrufen von „Alle Einträge löschen“.
+    /// Eine ältere Statusdatei darf einen geleerten freien Tag nicht reaktivieren.
+    pub fn resume_activity(&mut self, status: Option<Status>, now: NaiveDateTime, locked: bool) {
+        let today = |since: NaiveDateTime| since <= now && since.date() == now.date();
+        if self.free_day(now.date()) != Some(FreeDay::Stopped)
+            && self.absent(now.date()).is_none()
+            && self.mode(now) == Mode::Auto
+        {
+            match status {
+                Some(Status::Away(since, activity)) if today(since) => {
+                    let since = self.day(now.date()).map_or(since, |day| day.away_start(since, now, activity.note()));
+                    self.restore_away(since, activity);
+                    return;
+                }
+                Some(Status::Break(since)) if today(since) && !locked => {
+                    self.restore_break(since);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if locked || !self.start(now) {
+            self.pause_reason = if locked { PauseReason::Locked } else { PauseReason::Manual };
+            self.paused_since = Some(now);
+        }
+    }
+
     /// Eine Pause über „Arbeit unterbrechen“ fortsetzen, die vor einem Neustart der App begonnen hat.
-    pub fn restore_break(&mut self, since: NaiveDateTime) {
+    fn restore_break(&mut self, since: NaiveDateTime) {
         self.running_since = None;
         self.paused_since = Some(since);
         self.pause_reason = PauseReason::Break;
@@ -208,7 +237,7 @@ impl Tracker {
     }
 
     /// „Ohne Mac weiterarbeiten“ fortsetzen, das vor einem Neustart der App begonnen hat.
-    pub fn restore_away(&mut self, since: NaiveDateTime, activity: Activity) {
+    fn restore_away(&mut self, since: NaiveDateTime, activity: Activity) {
         self.running_since = None;
         self.paused_since = Some(since);
         self.pause_reason = PauseReason::Away;
@@ -422,7 +451,7 @@ impl Tracker {
             return false;
         }
         let away = self.on_away()
-            && self.paused_since.is_some_and(|since| since.date() == date && (from..=to).contains(&secs(since)));
+            && self.paused_since.is_some_and(|since| since.date() == date && (from..to).contains(&secs(since)));
         if away {
             // Zwischendurch gespeichert wurde die laufende Arbeit ohne Mac bis „jetzt“.
             if now.date() == date {
@@ -462,7 +491,7 @@ impl Tracker {
         if let Some(rec) = d.record(s) {
             info.work_secs = rec.shown_work_secs;
             info.pause_secs = rec.shown_pause_secs;
-            info.first_start = (rec.work_secs > 0 || d.start.is_some()).then_some(rec.first_start);
+            info.first_start = d.edit_bounds(s).0;
         }
         info.stretch_secs = Day::current_stretch_secs(&d.spans(s));
         info.start_manual = d.start.is_some();
@@ -510,13 +539,19 @@ impl Tracker {
             return Ok(Vec::new());
         }
         let at = at.map(|a| a.min(secs(now)));
-        if let Mode::Closed(end) = self.mode(now) {
-            if !day::bounds_in_order(at, Some(end)) {
-                return Err(Refused::StartNotBeforeEnd(end));
+        let snapshot = self.snapshot(now);
+        if let Some(d) = snapshot.iter().find(|d| d.date == now.date()) {
+            let end = d.edit_bounds(&self.settings).1;
+            if let Some(end) = end.filter(|end| !day::bounds_in_order(at, Some(*end))) {
+                if d.end.is_some() || at != Some(secs(now)) || !(self.is_running() || self.on_away()) {
+                    return Err(Refused::StartNotBeforeEnd(end));
+                }
             }
         }
         if let (Some(at), true, Some(since)) = (at, self.on_away(), self.paused_since) {
             if since.date() == now.date() && secs(since) < at {
+                // Auch den noch nicht abgeschlossenen Teil für den Kürzungshinweis berücksichtigen.
+                Self::commit_work(&mut self.days, since, now, self.away.note());
                 self.paused_since = Some(now.date().and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(at));
             }
         }
@@ -528,32 +563,23 @@ impl Tracker {
     /// Feierabend um `at` (höchstens jetzt). Arbeit ohne Mac danach entfällt (die letzte Angabe
     /// gilt); zurück kommt, was entfallen ist. Aufgezeichnet wird weiter, gezählt nicht mehr.
     ///
-    /// Abgelehnt wird ein Feierabend, mit dem der Tag nichts mehr zählte: vor dem
-    /// Arbeitszeitrahmen (kurz nach Mitternacht ist der Abend davor gemeint – der neue Tag
-    /// bliebe sonst gesperrt, bis jemand den Feierabend aufhebt) oder nicht nach dem manuellen
-    /// Arbeitsbeginn. Während „Arbeit unterbrechen“ endet der Tag mit der Unterbrechung, nicht
-    /// erst jetzt: Die Pause davor soll keine Arbeitszeit werden.
+    /// Die Grenze gilt auch außerhalb des Arbeitszeitrahmens. Während einer
+    /// Unterbrechung endet der Tag spätestens am Beginn der Unterbrechung.
     pub fn close_day(&mut self, now: NaiveDateTime, at: i64) -> Result<Vec<WorkBlock>, Refused> {
         if self.absent(now.date()).is_some() {
             return Ok(Vec::new());
         }
-        let mut at = at.clamp(0, secs(now));
-        let frame_from = self.settings.rules(now.date()).frame_from;
-        if at <= frame_from {
-            return Err(Refused::EndBeforeFrame(frame_from));
-        }
-        if let (true, Some(since)) = (self.on_break(), self.paused_since) {
-            if since.date() == now.date() {
-                at = at.min(secs(since));
-            }
-        }
-        let start = self.day(now.date()).and_then(|d| d.start);
-        if let Some(start) = start.filter(|s| !day::bounds_in_order(Some(*s), Some(at))) {
-            return Err(Refused::EndNotAfterStart(start));
-        }
+        let at = closing_time(
+            at.clamp(0, secs(now)),
+            self.status(now).break_start(now.date()),
+            self.today(now).first_start,
+        )?;
         if self.on_away() {
             let until = now.date().and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(at);
             self.end_away(until);
+        }
+        if self.on_break() {
+            self.pause_reason = PauseReason::Manual;
         }
         Ok(self.day_mut(now.date()).set_end(Some(at)))
     }
@@ -569,6 +595,26 @@ impl Tracker {
         self.cleanup();
     }
 
+    /// Nur das letzte Stück des laufenden Termins fortschreiben. Beim Widerrufen
+    /// kann es wieder länger werden, wenn der Block mit demselben Ende zurückkommt.
+    fn update_away_start(&mut self, day: &Day, now: NaiveDateTime) {
+        let Some(since) = self.paused_since.filter(|t| t.date() == day.date) else { return };
+        let saved = self.saved.iter().find(|d| d.date == day.date);
+        let note = self.away.note();
+        // Derselbe Termin kann durch eine andere Tätigkeit geteilt worden sein.
+        // Bei ⌘Z beginnt er wieder am ursprünglichen Anfang des letzten Blocks.
+        let mut since = since;
+        if let Some(last) = day.work.last() {
+            let old = saved.and_then(|d| d.work.last());
+            let same_end = old.is_some_and(|w| w.to == last.to && w.from <= secs(since) && w.to >= secs(since));
+            let was_empty = last.to == secs(since) && saved.is_some_and(|d| d.start == Some(last.to));
+            if last.note == note && (same_end || was_empty) {
+                since = day.date.and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(last.from);
+            }
+        }
+        self.paused_since = Some(day.away_start(since, now, note));
+    }
+
     /// Nach einer Änderung der Datenbank von außen (Fenster „Aufzeichnungen“) neu einlesen.
     /// Die laufende Periode bleibt erhalten; doppelt gespeicherte Zeiten werden zusammengefasst.
     pub fn replace_days(&mut self, days: Vec<Day>, settings: Settings, now: NaiveDateTime) {
@@ -581,14 +627,21 @@ impl Tracker {
         if self.running_since.is_some_and(deleted) {
             self.running_since = Some(now);
         }
-        if self.on_away() && self.paused_since.is_some_and(deleted) {
-            self.paused_since = Some(now);
+        if self.on_away() {
+            if self.paused_since.is_some_and(deleted) {
+                self.paused_since = Some(now);
+            } else if let Some(day) = days.iter().find(|d| d.date == now.date()) {
+                self.update_away_start(day, now);
+            }
         }
         self.saved = days.clone();
         self.days = days;
         self.settings = settings;
         if let Mode::Closed(at) = self.mode(now) {
-            // Feierabend im Fenster „Aufzeichnungen“: Arbeit ohne Mac endet damit.
+            // Feierabend im Fenster „Aufzeichnungen“ beendet auch eine Unterbrechung.
+            if self.on_break() {
+                self.pause_reason = PauseReason::Manual;
+            }
             if self.on_away() {
                 let until = now.date().and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(at.clamp(0, secs(now)));
                 self.end_away(until);
@@ -603,10 +656,8 @@ impl Tracker {
             self.paused_since = Some(now);
             self.pause_reason = PauseReason::Manual;
         }
-        // Freier Tag, alle Einträge gelöscht: Die Erfassung bleibt aus (ohne Eintrag).
-        if self.free_day(now.date()) == Some(FreeDay::Stopped)
-            && self.running_since.is_some_and(|since| since.date() == now.date())
-        {
+        // Auch eine Pause oder Arbeit ohne Mac endet beim Leeren eines freien Tages.
+        if self.free_day(now.date()) == Some(FreeDay::Stopped) {
             self.running_since = None;
             self.paused_since = Some(now);
             self.pause_reason = PauseReason::Manual;
@@ -619,7 +670,7 @@ impl Tracker {
     /// erfasst, zählt sie erst nach „Heute erfassen“ – wie beim ersten Entsperren.
     fn sync_free_day(&mut self, today: NaiveDate) {
         if self.settings.auto_counts_on(today) {
-            if self.counting(today) == Some(false) {
+            if self.free_day(today) == Some(FreeDay::Uncounted) {
                 self.day_mut(today).free_day = None;
                 self.cleanup();
             }
@@ -638,7 +689,17 @@ impl Tracker {
             day::day_mut(days, s.date()).add_work(secs(s), DAY_END, note);
             s = (s.date() + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
         }
-        day::day_mut(days, s.date()).add_work(secs(s), secs(end), note);
+        let d = day::day_mut(days, s.date());
+        let from = secs(d.away_start(s, end, note));
+        let resumed = d.breaks.iter().any(|b| b.to == from);
+        if let Some(last) = d.work.last_mut().filter(|w| {
+            w.note == note && w.from <= from && (from < w.to || resumed && from == w.to)
+        }) {
+            // Der Termin liegt unter einer Pause weiterhin vollständig vor.
+            last.to = last.to.max(secs(end));
+        } else {
+            d.add_work(from, secs(end), note);
+        }
         days.retain(|d| !d.is_empty());
     }
 
@@ -783,6 +844,114 @@ mod tests {
         t.replace_days(days, Settings::default(), dt(16, 17, 0));
         assert!(!t.on_away());
         assert_eq!(t.today(dt(16, 17, 0)).work_secs, hm(8, 30));
+    }
+
+    fn meeting() -> Tracker {
+        let mut t = Tracker::new(vec![], Settings::default());
+        t.start(dt(16, 8, 0));
+        t.go_away(dt(16, 12, 0), Activity::Meeting);
+        t.saved = t.snapshot(dt(16, 13, 0));
+        t
+    }
+
+    #[test]
+    fn new_activity_survives_ongoing_meeting_and_restart() {
+        let now = dt(16, 13, 0);
+        let later = dt(16, 13, 5);
+        for to in [hm(12, 45), hm(13, 0)] {
+            let mut t = meeting();
+            let mut days = t.saved.clone();
+            days[0].add_work(hm(12, 15), to, "Telefonat");
+            t.replace_days(days, Settings::default(), now);
+            assert_eq!(t.status(now), Status::Away(dt(16, 0, 0) + Duration::seconds(to), Activity::Meeting));
+            let mut restarted = Tracker::new(t.snapshot(now), Settings::default());
+            restarted.resume_activity(Some(t.status(now)), now, false);
+            let blocks = restarted.snapshot(later).remove(0).work;
+            assert_eq!(blocks.len(), 3);
+            assert_eq!((blocks[1].note.as_str(), blocks[1].to), ("Telefonat", to));
+            assert_eq!((blocks[2].from, blocks[2].to), (to, hm(13, 5)));
+        }
+    }
+
+    #[test]
+    fn ongoing_meeting_respects_record_edits() {
+        let mut t = meeting();
+        let mut edited = t.saved.clone();
+        edited[0].add_break(hm(12, 15), hm(12, 45));
+        t.replace_days(edited, Settings::default(), dt(16, 13, 0));
+        assert_eq!(t.paused_since, Some(dt(16, 12, 45)));
+        let mut restarted = Tracker::new(t.snapshot(dt(16, 13, 0)), Settings::default());
+        let stale = Status::Away(dt(16, 12, 0), Activity::Meeting);
+        restarted.resume_activity(Some(stale), dt(16, 13, 5), false);
+        assert_eq!(restarted.today(dt(16, 13, 5)).pause_secs, hm(0, 30));
+        assert_eq!(t.today(dt(16, 13, 5)).pause_secs, hm(0, 30));
+        t.start(dt(16, 13, 10));
+        let visible = t.days[0].visible_work();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[1].to, hm(13, 10));
+
+        let mut t = meeting();
+        let mut edited = t.saved.clone();
+        edited[0].set_start(Some(hm(12, 15)));
+        t.replace_days(edited, Settings::default(), dt(16, 13, 0));
+        assert_eq!(t.today(dt(16, 13, 0)).work_secs, hm(0, 45));
+        assert_eq!(t.paused_since, Some(dt(16, 12, 15)));
+    }
+
+    #[test]
+    fn closing_during_break_uses_effective_end() {
+        let mut t = Tracker::new(vec![], Settings::default());
+        t.start(dt(16, 6, 0));
+        t.take_break(dt(16, 6, 45));
+        t.close_day(dt(16, 7, 30), hm(7, 30)).unwrap();
+        assert_eq!(t.mode(dt(16, 7, 30)), Mode::Closed(hm(6, 45)));
+        assert_eq!(t.today(dt(16, 7, 30)).work_secs, 0);
+    }
+
+    #[test]
+    fn clearing_free_day_ends_break_and_away() {
+        let now = dt(21, 12, 0);
+        for away in [false, true] {
+            let mut t = Tracker::new(vec![], Settings::default());
+            t.start(dt(21, 8, 0));
+            t.set_counting(now.date(), true);
+            if away {
+                t.go_away(dt(21, 11, 0), Activity::Meeting);
+            } else {
+                t.take_break(dt(21, 11, 0));
+            }
+            t.saved = t.snapshot(now);
+            let mut cleared = Day::new(now.date());
+            cleared.free_day = Some(FreeDay::Stopped);
+            t.replace_days(vec![cleared.clone()], Settings::default(), now);
+            assert!(!t.on_away() && !t.on_break());
+            assert!(!t.start(dt(21, 12, 30)));
+            assert_eq!(t.snapshot(dt(21, 13, 0)), vec![cleared]);
+        }
+    }
+
+    #[test]
+    fn stopped_survives_restart_even_when_all_days_usually_count() {
+        let now = dt(21, 13, 0);
+        let mut day = Day::new(now.date());
+        day.free_day = Some(FreeDay::Stopped);
+        let all = Settings { auto_workdays_only: false, ..Settings::default() };
+        let mut t = Tracker::new(vec![day.clone()], all.clone());
+        t.resume_activity(Some(Status::Away(dt(21, 12, 0), Activity::Meeting)), now, false);
+        t.replace_days(vec![day.clone()], all, now);
+        assert_eq!(t.status(now), Status::FreeDay);
+        assert!(!t.start(now));
+        assert_eq!(t.snapshot(now), vec![day]);
+        assert!(t.start(dt(22, 8, 0)));
+    }
+
+    #[test]
+    fn removing_adjacent_block_keeps_ongoing_meeting() {
+        let mut t = meeting();
+        let now = dt(16, 13, 0);
+        t.add_work(now.date(), hm(11, 0), hm(12, 0), "Telefonat");
+        assert!(!t.remove_work(now.date(), hm(11, 0), hm(12, 0), now));
+        assert!(t.on_away());
     }
 
     #[test]
@@ -982,9 +1151,9 @@ mod tests {
         assert!(!t.in_frame(dt(16, 6, 59)));
         assert!(t.in_frame(dt(16, 7, 0)));
         let info = t.today(dt(16, 6, 50));
-        assert_eq!((info.work_secs, info.first_start), (0, None));
+        assert_eq!((info.work_secs, info.first_start), (0, Some(hm(6, 30))));
         let info = t.today(dt(16, 8, 0));
-        assert_eq!((info.work_secs, info.first_start), (hm(1, 0), Some(hm(7, 0))));
+        assert_eq!((info.work_secs, info.first_start), (hm(1, 0), Some(hm(6, 30))));
         assert!(matches!(&info.warnings[..], [Warning::OutsideFrame { spans, .. }] if spans.len() == 1));
         // Zurücksetzen heißt: ab dem ersten Entsperren, auch wenn es vor dem Rahmen liegt.
         assert_eq!(info.auto_first, Some(hm(6, 30)));
@@ -1016,13 +1185,13 @@ mod tests {
     }
 
     #[test]
-    fn close_day_refuses_what_would_count_nothing() {
-        // Kurz nach Mitternacht ist der Abend davor gemeint: Der neue Tag bleibt offen.
+    fn closing_before_frame_is_allowed_but_order_still_matters() {
         let mut t = Tracker::new(vec![], Settings::default());
         t.start(dt(16, 21, 0));
         t.roll_over(dt(17, 0, 10));
-        assert_eq!(t.close_day(dt(17, 0, 10), hm(0, 10)), Err(Refused::EndBeforeFrame(hm(7, 0))));
-        assert_eq!(t.mode(dt(17, 0, 10)), Mode::Auto);
+        t.close_day(dt(17, 0, 10), hm(0, 10)).unwrap();
+        assert_eq!(t.mode(dt(17, 0, 10)), Mode::Closed(hm(0, 10)));
+        t.reopen_day(dt(17, 0, 10));
         t.stop(dt(17, 0, 20), PauseReason::Locked);
         t.start(dt(17, 8, 0));
         assert_eq!(t.today(dt(17, 9, 0)).work_secs, hm(1, 0));
@@ -1048,6 +1217,7 @@ mod tests {
         // „Feierabend → Jetzt“ eine halbe Stunde später: Die Pause wird keine Arbeitszeit.
         t.close_day(dt(16, 16, 30), hm(16, 30)).unwrap();
         assert_eq!(t.mode(dt(16, 16, 30)), Mode::Closed(hm(16, 0)));
+        assert!(!t.on_break());
         assert_eq!(t.today(dt(16, 17, 0)).work_secs, hm(8, 0));
         // Ein früherer Feierabend bleibt, wie gewählt.
         let mut t = Tracker::new(vec![], Settings::default());
@@ -1114,7 +1284,8 @@ mod tests {
         // Läuft gerade Arbeit ohne Mac, zählt sie erst ab dem neuen Beginn.
         let mut t = Tracker::new(vec![], Settings::default());
         t.go_away(dt(16, 8, 0), Activity::Call);
-        assert_eq!(t.set_start(dt(16, 9, 0), Some(hm(8, 30))), Ok(vec![]));
+        let cut = t.set_start(dt(16, 9, 0), Some(hm(8, 30))).unwrap();
+        assert_eq!(cut.iter().map(WorkBlock::describe).collect::<Vec<_>>(), ["Telefonat 08:00–08:30"]);
         assert_eq!(t.today(dt(16, 9, 0)).work_secs, hm(0, 30));
     }
 
