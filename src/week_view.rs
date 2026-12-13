@@ -121,6 +121,12 @@ struct Column {
     edges: Option<Edges>,
 }
 
+impl Column {
+    fn has_work(&self) -> bool {
+        self.blocks.iter().any(|b| b.kind == Kind::Work && b.to > b.from)
+    }
+}
+
 /// Arbeitsbeginn oder Feierabend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -156,7 +162,7 @@ impl Edges {
 /// Arbeit ohne Mac in einer Tagesspalte.
 #[derive(Clone, Debug, PartialEq)]
 struct Manual {
-    /// Der Teil, der zählt (schraffiert).
+    /// Sichtbarer Teil der Tätigkeit, auch außerhalb des Rahmens schraffiert.
     span: Span,
     /// Der eingetragene Block, aus dem er stammt (wird beim Löschen entfernt).
     block: Span,
@@ -267,6 +273,15 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
     };
     let spans = day.spans(s);
     let now_secs = secs_of(snap.now.time());
+    // Der Zeitrahmen kann die laufende Arbeit in mehrere Blöcke teilen.
+    // Nur der Block am tatsächlichen Ende trägt „jetzt“.
+    let mut edges = if day.uncounted() { None } else { edges(day, s, snap.running && date == today, now_secs) };
+    if let Some(e) = &mut edges {
+        if date == today {
+            e.pause = snap.pause;
+        }
+    }
+    let live_end = edges.filter(|e| e.running).map(|e| e.end);
     let n = spans.len();
     let mut blocks: Vec<Block> = spans
         .iter()
@@ -275,26 +290,21 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
             from: sp.from,
             to: sp.to,
             kind: Kind::Work,
-            running: snap.running && date == snap.now.date() && k + 1 == n && sp.to >= now_secs - 60,
-            notes: notes(day, s, *sp, k == 0, k + 1 == n),
+            running: Some(sp.to) == live_end,
+            notes: notes(day, *sp, k == 0, k + 1 == n),
         })
         .collect();
-    // Freier Tag, dessen erfasste Zeit nicht zählt: Arbeitsbeginn und Feierabend gibt es erst
-    // nach „Erfasste Zeit zählen“ (wie im Menü und im Inspektor) – auch neben Arbeit ohne Mac.
-    let mut edges = if day.uncounted() { None } else { edges(day, s, snap.running && date == today, now_secs) };
-    if let Some(e) = &mut edges {
-        if date == today {
-            e.pause = snap.pause;
-        }
-    }
-    // Wie bei den Hinweisen: Abschnitte unter einer Minute lohnen keine Anzeige.
-    blocks.extend(day.outside_frame_spans(s).into_iter().filter(|x| x.len() >= 60).map(|sp| Block {
-        from: sp.from,
-        to: sp.to,
-        kind: Kind::Outside,
-        running: snap.running && date == today && sp.to >= now_secs - 60,
-        notes: notes(day, s, sp, true, true),
-    }));
+    blocks.extend(
+        day.outside_frame_spans(s).into_iter()
+            .filter(|x| x.len() >= 60 || Some(x.to) == live_end)
+            .map(|sp| Block {
+                from: sp.from,
+                to: sp.to,
+                kind: Kind::Outside,
+                running: Some(sp.to) == live_end,
+                notes: notes(day, sp, true, true),
+            }),
+    );
     blocks.extend(day.uncounted_auto_spans(s).into_iter().filter(|x| x.len() >= 60).map(|sp| Block {
         from: sp.from,
         to: sp.to,
@@ -302,7 +312,6 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
         running: false,
         notes: Vec::new(),
     }));
-    let (work_secs, pause_secs) = day.record(s).map(|r| (r.shown_work_secs, r.shown_pause_secs)).unwrap_or((0, 0));
     let warnings = rules::day_warnings(days, date, s).iter().map(Warning::text).collect();
     let manual = day
         .visible_work()
@@ -310,6 +319,16 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
         .map(|w| Manual { span: w.span(), block: w.span(), note: w.note })
         .collect();
     let gaps = day.pauses(s);
+    if let Some(e) = edges {
+        for block in &mut blocks {
+            if block.to <= e.start && block.kind != Kind::FreeDay {
+                block.notes.push(format!("Tätigkeit vor dem festgelegten Arbeitsbeginn um {} Uhr", fmt_clock(e.start)));
+            }
+            if block.from >= e.end && block.kind != Kind::FreeDay {
+                block.notes.push(format!("Tätigkeit nach dem festgelegten Feierabend um {} Uhr", fmt_clock(e.end)));
+            }
+        }
+    }
     let absence = day.absence.map(|a| (a.short(), a.label()));
     // Einträge, aber keine Arbeitszeit (z. B. nur eine Pause): Das Soll zählt trotzdem.
     let rec = day.record(s).unwrap_or(crate::day::DayRecord {
@@ -324,7 +343,10 @@ fn column(days: &[Day], snap: &Snapshot, date: NaiveDate) -> Column {
         .then(|| s.counted_target(day, &rec, today))
         .filter(|t| *t > 0);
     let locked = day.locks_entries();
-    Column { date, blocks, work_secs, pause_secs, warnings, manual, gaps, absence, missing, locked, edges }
+    Column {
+        date, blocks, work_secs: rec.shown_work_secs, pause_secs: rec.shown_pause_secs,
+        warnings, manual, gaps, absence, missing, locked, edges,
+    }
 }
 
 /// Auch außerhalb des Rahmens sind die tatsächlichen Zeiten bearbeitbar.
@@ -350,7 +372,7 @@ fn edges(day: &Day, s: &Settings, running: bool, now: i64) -> Option<Edges> {
 
 /// Hinweise, welche Grenzen eines Abschnitts manuell festgelegt wurden und wann darin
 /// ohne Mac gearbeitet wurde.
-fn notes(day: &Day, s: &Settings, sp: Span, first: bool, last: bool) -> Vec<String> {
+fn notes(day: &Day, sp: Span, first: bool, last: bool) -> Vec<String> {
     let mut out = Vec::new();
     if first && day.start == Some(sp.from) {
         out.push("Arbeitsbeginn manuell festgelegt".to_string());
@@ -361,7 +383,7 @@ fn notes(day: &Day, s: &Settings, sp: Span, first: bool, last: bool) -> Vec<Stri
     if day.breaks.iter().any(|b| b.from == sp.to) {
         out.push("endet mit einer manuellen Pause".to_string());
     }
-    for (w, block) in day.counted_work(s).into_iter().filter(|(w, _)| w.from >= sp.from && w.to <= sp.to) {
+    for (w, block) in day.work_in(sp) {
         let note = if block.note.is_empty() { String::new() } else { format!(" ({})", block.note) };
         out.push(format!("ohne Mac gearbeitet {} – {}{note}", fmt_clock(w.from), fmt_clock(w.to)));
     }
@@ -393,10 +415,8 @@ fn week_summary_parts(snap: &Snapshot, monday: NaiveDate, cols: &[Column]) -> (S
     let head = format!("Woche: {}  ·  Pausen: {}", store::fmt_hm(total), store::fmt_hm(pauses));
     let to = (monday + Duration::days(6)).min(today);
     let (work, target) = rules::balance(&snap.days, monday, to, today, &snap.settings);
-    // Ohne Arbeitszeit und ohne Soll (z. B. Zeitausgleich) gibt es keinen Saldo.
-    if work == 0 && target == 0 {
-        return (head, None);
-    }
+    // Wie die Wochenzeile der Tabelle zeigt auch eine abgeschlossene oder
+    // laufende Woche ohne angerechnete Stunden einen Saldo von null.
     (format!("{head}  ·  Saldo "), Some(work - target))
 }
 
@@ -1318,7 +1338,7 @@ fn bounds_editable() -> bool {
 
 /// Tagesgrenzen und Zukunft begrenzen die Eingabe, der Rahmen nur die Anrechnung.
 fn drag_limits(e: &Edges, bound: Bound, limit: Option<i64>, grid: (i64, i64)) -> Option<(i64, i64)> {
-    let limit = limit?.min(grid.1).min(DAY_END - 60);
+    let limit = limit?.min(grid.1).min(DAY_END);
     let (lo, hi) = match bound {
         Bound::Start => (grid.0, (e.end - 1).min(limit)),
         Bound::End => ((e.start + 1).max(grid.0), limit.min(e.pause.unwrap_or(DAY_END))),
@@ -1694,7 +1714,10 @@ fn show_bound_dialog(date: NaiveDate, bound: Bound) {
         return;
     }
     let mtm = mtm();
-    let field = records::time_field(date, e.get(bound).0);
+    let field = match bound {
+        Bound::Start => records::time_field(date, e.start),
+        Bound::End => records::end_time_field(date, e.end),
+    };
     let today = DATA.with(|d| d.try_borrow().ok()?.snap.as_ref().map(|s| s.now.date())) == Some(date);
     let (title, text) = match bound {
         Bound::Start => (
@@ -1709,14 +1732,18 @@ fn show_bound_dialog(date: NaiveDate, bound: Bound) {
         ),
     };
     let mut info = format!("{} · {text} Zeit außerhalb des Arbeitszeitrahmens wird separat angezeigt.", fmt_day(date));
-    // Wann das war – liegt es außerhalb des Arbeitszeitrahmens (etwa ab 00:00 Uhr, über
-    // Mitternacht gearbeitet), steht im Feld ein anderer Wert.
+    // Der Dialog bearbeitet die gesetzte Grenze. Ein früherer oder späterer
+    // Nachtrag bleibt bis zu einer tatsächlichen Änderung eigenständig.
     match (bound, e.get(bound).1) {
         (Bound::Start, Some(a)) => info.push_str(&format!(" Ohne manuelle Angabe beginnt die Arbeit um {} Uhr.", fmt_clock(a))),
         (Bound::End, Some(a)) if !e.running => {
             info.push_str(&format!(" Ohne manuelle Angabe endet die Arbeit um {} Uhr.", fmt_clock(a)))
         }
         _ => {}
+    }
+    if !today && bound == Bound::End {
+        info.push(' ');
+        info.push_str(records::MIDNIGHT_HINT);
     }
     if today && bound == Bound::End {
         if let Some(since) = e.pause {
@@ -1810,8 +1837,8 @@ fn editable() -> bool {
 /// Vorschlag für Arbeit ohne Mac bei einem Klick um `at` in die Spalte `c`: in einer Pause
 /// die ganze Pause, vor dem Arbeitsbeginn und nach dem Feierabend 30 Minuten (bzw. die
 /// Mindestdauer `min_work`, wenn sie länger ist) ab dem Klick, auf 5 Minuten abgerundet.
-/// Stößt das an „jetzt“ (bzw. 23:59) und bliebe kürzer als die Mindestdauer, beginnt der
-/// Vorschlag früher, soweit der freie Bereich reicht – sonst ist es der ganze freie Bereich.
+/// Stößt das an „jetzt“ (bzw. 24:00) und bliebe kürzer als die Mindestdauer, beginnt der
+/// Vorschlag früher, soweit der freie Bereich reicht. Bei zu wenig Platz entfällt er.
 /// Was hier vorgeschlagen ist, nimmt der Dialog unverändert an (siehe [`work_input`]).
 /// `None` auf einem Abschnitt und in der Zukunft.
 fn free_preset(c: &Column, at: i64, now: NaiveDateTime, min_work: i64) -> Option<Span> {
@@ -1825,15 +1852,16 @@ fn free_preset(c: &Column, at: i64, now: NaiveDateTime, min_work: i64) -> Option
     if let Some(gap) = c.gaps.iter().find(|g| (g.from..g.to).contains(&at)) {
         return Some(*gap);
     }
-    let from = at / 300 * 300;
-    let to = (from + FREE_PRESET.max(min_work)).min(limit);
+    // Auch vor dem ersten Termin darf der Vorschlag keine bestehende Tätigkeit überschreiben.
+    let area = free_spans(c, now).into_iter().find(|s| (s.from..s.to).contains(&at))?;
+    let from = (at / 300 * 300).max(area.from);
+    let to = (from + FREE_PRESET.max(min_work)).min(area.to);
     if records::shown_len(from, to) >= min_work {
         return Some(Span::new(from, to));
     }
     // Nach vorn verlängern, aber nicht in einen Abschnitt hinein.
-    let area_from = free_spans(c, now).into_iter().find(|s| (s.from..s.to).contains(&at)).map_or(from, |s| s.from);
     let earlier = (to / 60 * 60 - min_work).div_euclid(300) * 300;
-    let from = earlier.max(area_from);
+    let from = earlier.max(area.from);
     (records::shown_len(from, to) >= min_work).then_some(Span::new(from, to))
 }
 
@@ -1841,7 +1869,7 @@ fn free_preset(c: &Column, at: i64, now: NaiveDateTime, min_work: i64) -> Option
 /// jetzt, an zukünftigen Tagen gar nicht.
 fn free_limit(date: NaiveDate, now: NaiveDateTime) -> Option<i64> {
     match date.cmp(&now.date()) {
-        std::cmp::Ordering::Less => Some(DAY_END - 60),
+        std::cmp::Ordering::Less => Some(DAY_END),
         std::cmp::Ordering::Equal => Some(secs_of(now.time())),
         std::cmp::Ordering::Greater => None,
     }
@@ -1922,7 +1950,7 @@ fn show_add_work(date: NaiveDate, preset: Span, error: Option<(&str, Span, Activ
     let mtm = mtm();
     let (span, activity) = error.map(|(_, sp, a)| (sp, a)).unwrap_or((preset, Activity::Meeting));
     let from = records::time_field(date, span.from);
-    let to = records::time_field(date, span.to);
+    let to = records::end_time_field(date, span.to);
     let reason = records::activity_popup(activity);
 
     let label = |text: &str| NSTextField::labelWithString(&ns(text), mtm);
@@ -1966,8 +1994,8 @@ fn show_add_work(date: NaiveDate, preset: Span, error: Option<(&str, Span, Activ
     alert.setMessageText(&ns("Arbeit ohne Mac eintragen"));
     alert.setInformativeText(&ns(&format!(
         "{}: Telefonat, Meeting oder Termin bei gesperrtem Mac zählt als Arbeitszeit. \
-         Eine Pause in dieser Zeit entfällt.",
-        fmt_day(date)
+         Eine Pause in dieser Zeit entfällt.{}",
+        fmt_day(date), if date < chrono::Local::now().date_naive() { format!(" {}", records::MIDNIGHT_HINT) } else { String::new() }
     )));
     if error.is_some() {
         alert.setAlertStyle(NSAlertStyle::Warning);
@@ -2042,8 +2070,9 @@ fn break_action(day: &Day, col: &Column, at: i64, snap: &Snapshot) -> Option<Bre
         });
     }
     let block = day.unclipped_spans(&snap.settings).into_iter().find(|b| (b.from..b.to).contains(&at))?;
-    let window = day.break_windows(&snap.settings, snap.now).into_iter()
-        .find(|w| w.from >= block.from && w.to <= block.to)?;
+    let window = day.break_windows(&snap.settings, snap.now, snap.running).into_iter()
+        .filter(|w| w.from >= block.from && w.to <= block.to)
+        .min_by_key(|w| (at - at.clamp(w.from, w.to)).abs())?;
     let min = snap.settings.rules(day.date).min_pause;
     let len = (30 * 60).max(min).min(window.len());
     let from = (at / 300 * 300).clamp(window.from, window.to - len);
@@ -2099,8 +2128,8 @@ fn context_at(view: &WeekView, p: NSPoint) -> Option<Context> {
         // Arbeitsbeginn auf dem ersten Abschnitt, Feierabend auf dem letzten (oder an der Kante).
         if bounds_editable() {
             let zones = edge_rects(&geo, &d);
-            let first = c.blocks.iter().min_by_key(|b| b.from);
-            let last = c.blocks.iter().max_by_key(|b| b.to);
+            let first = c.edges.and_then(|e| c.blocks.iter().find(|b| (b.from..b.to).contains(&e.start)));
+            let last = c.edges.and_then(|e| c.blocks.iter().find(|b| b.from < e.end && e.end <= b.to));
             for (bound, block) in [(Bound::Start, first), (Bound::End, last)] {
                 let zone = zones.iter().find(|(i, b, _)| *i == col && *b == bound).map(|(.., r)| *r);
                 let on_block = block.is_some_and(|b| contains(geo.block_rect(col, b), p));
@@ -2389,7 +2418,8 @@ fn ax_items(cols: &[Column]) -> Vec<(usize, AxPart, String)> {
             add_sentence(&mut head, absence);
         }
         if let Some(target) = c.missing {
-            add_sentence(&mut head, &format!("Nichts erfasst, Saldo minus {}", spoken_dur(target)));
+            let reason = if c.blocks.is_empty() { "Nichts erfasst" } else { "Keine angerechnete Arbeitszeit" };
+            add_sentence(&mut head, &format!("{reason}, Saldo minus {}", spoken_dur(target)));
         }
         for w in &c.warnings {
             add_sentence(&mut head, &format!("Hinweis: {w}"));
@@ -2466,8 +2496,8 @@ fn ax_children(view: &WeekView) -> Retained<NSArray<AnyObject>> {
                 if let (AxPart::Span(sp), Some(e)) = (part, c.edges) {
                     let work = c.blocks.iter().any(|b| b.kind != Kind::FreeDay && Span::new(b.from, b.to) == sp);
                     let bounds: Vec<Bound> = [
-                        (Bound::Start, work && sp.from == e.start),
-                        (Bound::End, work && sp.to == e.end),
+                        (Bound::Start, work && (sp.from..sp.to).contains(&e.start)),
+                        (Bound::End, work && sp.from < e.end && e.end <= sp.to),
                     ]
                     .into_iter()
                     .filter(|&(b, on)| on && zones.iter().any(|&(i, zb, _)| i == col && zb == b))
@@ -2920,16 +2950,17 @@ fn draw(
         text_in(&title, title_rect, &a);
         // Ohne Arbeitszeit steht dort die Abwesenheit, an einem Arbeitstag ohne Eintrag das
         // fehlende Soll in Rot (sonst ein Strich).
-        let total = match (&c.absence, c.work_secs > 0, c.missing) {
+        let total = match (&c.absence, c.has_work(), c.missing) {
             (_, true, _) => store::fmt_hm(c.work_secs),
             (Some((short, _)), false, _) => short.clone(),
             (None, false, Some(target)) => rules::fmt_balance(-target),
+            (None, false, None) if !c.blocks.is_empty() => store::fmt_hm(0),
             (None, false, None) => "–".to_string(),
         };
         let minus = palette::balance(-c.missing.unwrap_or(0));
         let total_color = if warn {
             &orange
-        } else if c.work_secs == 0 && c.absence.is_none() && c.missing.is_some() {
+        } else if !c.has_work() && c.absence.is_none() && c.missing.is_some() {
             &minus
         } else {
             &secondary
@@ -2942,7 +2973,7 @@ fn draw(
         let (tw, pw) = (text_width(&total, &a), text_width(&pause, &pa));
         let cup_w = cup.as_ref().map_or(0.0, |img| img.size().width + 3.0);
         let width = tw + 12.0 + cup_w + pw;
-        if c.work_secs > 0 && width <= total_rect.size.width {
+        if c.has_work() && width <= total_rect.size.width {
             let x0 = (x + (geo.col_w(i) - width) / 2.0).round();
             text_in(&total, NSRect::new(NSPoint::new(x0, 24.0), NSSize::new(tw, 15.0)), &a);
             let mut px = x0 + tw + 12.0;
@@ -2999,9 +3030,10 @@ fn draw(
         };
         round_fill(bx.rect, 4.0, &tint);
         // Arbeit ohne Mac schraffiert.
-        if b.kind == Kind::Work {
+        if b.kind != Kind::FreeDay {
             for m in d.cols[bx.col].manual.iter().filter(|m| m.span.from < b.to && m.span.to > b.from) {
-                hatch(geo.span_rect(bx.col, m.span), &accent.colorWithAlphaComponent(0.35));
+                let clipped = Span::new(m.span.from.max(b.from), m.span.to.min(b.to));
+                hatch(geo.span_rect(bx.col, clipped), &bar.colorWithAlphaComponent(0.35));
             }
         }
         // Farbiger Rand links, wie bei Terminen in Kalender.
@@ -3021,10 +3053,11 @@ fn draw(
             }
         }
         // Art der Arbeit ohne Mac hell in der Schraffur, wenn Platz ist.
-        if b.kind == Kind::Work {
+        if b.kind != Kind::FreeDay {
             let taken: Vec<NSRect> = bx.pieces.iter().map(hit_rect).collect();
             for m in d.cols[bx.col].manual.iter().filter(|m| m.span.from < b.to && m.span.to > b.from) {
-                let r = geo.span_rect(bx.col, m.span);
+                let clipped = Span::new(m.span.from.max(b.from), m.span.to.min(b.to));
+                let r = geo.span_rect(bx.col, clipped);
                 if let Some(at) = work_label_rect(r, &taken, text_width(work_label(&m.note), &work_attrs)) {
                     text_in(work_label(&m.note), at, &work_attrs);
                 }
@@ -3207,7 +3240,7 @@ fn update_tooltips(view: &WeekView) {
         let mut out = Vec::new();
         for (i, c) in d.cols.iter().enumerate() {
             let mut text = String::new();
-            if c.work_secs > 0 {
+            if c.has_work() {
                 text = format!(
                     "{}\nArbeitszeit {}  ·  Pausen {}",
                     fmt_day(c.date),
@@ -3222,7 +3255,12 @@ fn update_tooltips(view: &WeekView) {
                 }
             }
             if let Some(target) = c.missing {
-                text.push_str(&format!("{}\n{}", fmt_day(c.date), missing_text(target)));
+                let note = if c.blocks.is_empty() {
+                    missing_text(target)
+                } else {
+                    format!("Keine angerechnete Arbeitszeit. Das Soll von {} zählt als Minus.", store::fmt_hm(target))
+                };
+                text.push_str(&format!("{}\n{note}", fmt_day(c.date)));
             }
             if !c.warnings.is_empty() {
                 text.push_str(&if text.is_empty() { format!("Hinweise für {}:", fmt_day(c.date)) } else { "\n\nHinweise:".to_string() });
@@ -3739,6 +3777,7 @@ mod tests {
         // Vor dem Beginn und nach dem Feierabend: 30 Minuten ab dem Klick (5-Minuten-Raster).
         assert_eq!(free_preset(c, h(7, 13), at(20, 0), M), Some(Span::new(h(7, 10), h(7, 40))));
         assert_eq!(free_preset(c, h(18, 2), at(20, 0), M), Some(Span::new(h(18, 0), h(18, 30))));
+        assert_eq!(free_preset(c, h(7, 55), at(20, 0), M), Some(Span::new(h(7, 45), h(8, 0))));
         // Auf einem Abschnitt nichts.
         assert_eq!(free_preset(c, h(9, 0), at(20, 0), M), None);
         // Heute nicht in der Zukunft; das Ende höchstens jetzt. Kurz vor jetzt bliebe der
@@ -3756,11 +3795,98 @@ mod tests {
         );
         assert_eq!(free_spans(c, at(18, 0)).last(), Some(&Span::new(h(17, 0), h(18, 0))));
         assert!(free_spans(&cols[2], at(20, 0)).is_empty());
-        assert_eq!(free_spans(&cols[0], at(20, 0)), vec![Span::new(0, h(23, 59))]);
-        // Bis höchstens 23:59 (und dafür früher).
-        assert_eq!(free_preset(&cols[0], h(23, 50), at(20, 0), M), Some(Span::new(h(23, 40), h(23, 59))));
+        assert_eq!(free_spans(&cols[0], at(20, 0)), vec![Span::new(0, DAY_END)]);
+        // Bis höchstens 24:00 (und dafür früher).
+        assert_eq!(free_preset(&cols[0], h(23, 50), at(20, 0), M), Some(Span::new(h(23, 45), DAY_END)));
         // Längere Mindestdauer: Vorschlag mindestens so lang.
         assert_eq!(free_preset(c, h(18, 2), at(20, 0), 45 * 60), Some(Span::new(h(18, 0), h(18, 45))));
+    }
+
+    #[test]
+    fn early_pause_is_editable_without_extending_over_the_meeting() {
+        let date = date(2026, 11, 16);
+        let now = date.succ_opt().unwrap().and_hms_opt(11, 0, 0).unwrap();
+        let mut day = Day::new(date);
+        day.add_work(h(6, 0), h(9, 0), "Meeting");
+        day.add_break(h(6, 15), h(6, 35));
+        let s = snap(vec![day.clone()], now, false);
+        let col = column(&s.days, &s, date);
+        let gap = Span::new(h(6, 15), h(6, 35));
+        assert_eq!(col.gaps, [gap]);
+        assert_eq!((col.work_secs, col.pause_secs), (h(2, 0), 0));
+        let min = h(0, 30);
+        let preset = free_preset(&col, h(6, 20), now, min).unwrap();
+        assert_eq!(preset, gap);
+        let input = work_input(preset.from, preset.to, preset, &col.gaps, min, free_limit(date, now)).unwrap();
+        let joined = day.join_work_gaps(input.from, input.to, s.settings.rules(date).min_pause);
+        assert_eq!(joined.span, gap);
+        day.add_work(joined.span.from, joined.span.to, "Telefonat");
+        assert_eq!(day.work[2].from, h(6, 35));
+        assert_eq!(day.work[2].note, "Meeting");
+    }
+
+    #[test]
+    fn entirely_outside_meeting_keeps_label_and_timing() {
+        let date = date(2026, 11, 16);
+        let mut d = Day::new(date);
+        d.add_work(h(5, 0), h(6, 45), "Meeting");
+        let s = snap(vec![d], date.succ_opt().unwrap().and_hms_opt(10, 0, 0).unwrap(), false);
+        let c = column(&s.days, &s, date);
+        assert_eq!(c.work_secs, 0);
+        assert_eq!(c.blocks[0].kind, Kind::Outside);
+        assert!(c.blocks[0].notes.iter().any(|n| n.contains("Meeting") && n.contains("05:00")));
+        assert_eq!(c.manual[0].span, Span::new(h(5, 0), h(6, 45)));
+        assert!(!ax_items(&[c])[0].2.contains("Nichts erfasst"));
+    }
+
+    #[test]
+    fn consistency_only_the_latest_block_is_running_at_frame_edges() {
+        let day = date(2026, 11, 16);
+        for (hh, mm, ss) in [(6, 45, 0), (7, 0, 0), (7, 0, 1), (7, 1, 0), (22, 0, 0), (22, 0, 5), (22, 1, 0)] {
+            let now = day.and_hms_opt(hh, mm, ss).unwrap();
+            let mut d = Day::new(day);
+            d.add_period(h(6, 0), secs_of(now.time()));
+            let s = snap(vec![d], now, true);
+            let col = column(&s.days, &s, day);
+            let live: Vec<_> = col.blocks.iter().filter(|b| b.running).map(|b| b.to).collect();
+            assert_eq!(live, [secs_of(now.time())], "{now}");
+            assert!(col.edges.unwrap().running);
+        }
+    }
+
+    #[test]
+    fn consistency_short_work_is_included_in_weekly_balance() {
+        let day = date(2026, 11, 16);
+        let mut d = Day::new(day);
+        d.add_period(h(9, 0) + 10, h(9, 0) + 50);
+        let s = snap(vec![d], day.and_hms_opt(10, 0, 0).unwrap(), false);
+        let cols = columns(&s, day);
+        assert_eq!(week_summary_parts(&s, day, &cols).1, Some(0));
+    }
+
+    #[test]
+    fn consistency_week_with_only_outside_time_keeps_zero_balance() {
+        let mon = date(2026, 11, 16);
+        let mut d = Day::new(mon);
+        d.add_period(h(6, 0), h(6, 45));
+        let s = snap(vec![d], mon.and_hms_opt(6, 45, 0).unwrap(), true);
+        let cols = columns(&s, mon);
+        assert_eq!(week_summary_parts(&s, mon, &cols).1, Some(0));
+        assert_eq!(cols[0].work_secs, 0);
+        assert!(cols[0].blocks[0].running);
+    }
+
+    #[test]
+    fn last_minute_is_available_without_cutting_the_block() {
+        let day = date(2026, 11, 16);
+        let now = day.succ_opt().unwrap().and_hms_opt(10, 0, 0).unwrap();
+        let mut d = Day::new(day);
+        d.add_work(h(17, 0), DAY_END, "Meeting");
+        let e = super::edges(&d, &Settings::default(), false, 0).unwrap();
+        let limit = free_limit(day, now);
+        assert_eq!(drag_limits(&e, Bound::End, limit, (0, DAY_END)).unwrap().1, DAY_END);
+        assert_eq!(dialog_result(&e, Bound::End, DAY_END, limit), Ok(None));
+        assert_eq!(dialog_result(&e, Bound::End, DAY_END - 60, limit), Ok(Some(Some(DAY_END - 60))));
     }
 
     #[test]
@@ -3988,7 +4114,7 @@ mod tests {
     fn dragging_snaps_and_stays_in_limits() {
         let e = edges(h(8, 12), h(17, 0));
         let grid = (h(7, 0), h(19, 0));
-        let past = Some(DAY_END - 60);
+        let past = Some(DAY_END);
         assert_eq!(drag_limits(&e, Bound::Start, past, grid), Some((h(7, 0), h(16, 59))));
         assert_eq!(drag_limits(&e, Bound::End, past, grid), Some((h(8, 13), h(19, 0))));
         // Heute höchstens bis jetzt (auf die Minute), in der Zukunft gar nicht.
@@ -4177,7 +4303,7 @@ mod tests {
 
     #[test]
     fn bound_dialog_follows_the_drag_limits() {
-        let past = Some(DAY_END - 60);
+        let past = Some(DAY_END);
         let auto = edges(h(8, 12) + 23, h(17, 0) + 41);
         // „Übernehmen“ ohne Änderung: Das Feld zeigt 08:12 – das bleibt automatisch.
         assert_eq!(dialog_result(&auto, Bound::Start, h(8, 12), past), Ok(None));
@@ -4212,7 +4338,7 @@ mod tests {
     #[test]
     fn work_dialog_accepts_its_own_presets() {
         const MIN: i64 = 30 * 60;
-        let past = Some(DAY_END - 60);
+        let past = Some(DAY_END);
         // Vorschlag: die Pause 12:00:37–12:20:10 (20 Min., kürzer als die Mindestdauer).
         let gap = Span::new(h(12, 0) + 37, h(12, 20) + 10);
         assert_eq!(work_input(h(12, 0), h(12, 20), gap, &[gap], MIN, past), Ok(gap), "sekundengenau die Pause");
@@ -4292,7 +4418,7 @@ mod tests {
         let cols = columns(&snap(vec![long], date(2026, 11, 22).and_hms_opt(9, 0, 0).unwrap(), false), date(2026, 11, 16));
         let items = ax_items(&cols);
         let texts: Vec<&str> = items.iter().filter(|(c, ..)| *c == 2).map(|(.., t)| t.as_str()).collect();
-        assert!(texts[0].starts_with("Mittwoch, 18. November: Arbeitszeit 11 Std., Pausen 0 Min. Hinweis: Ab 9 Std."), "{}", texts[0]);
+        assert!(texts[0].starts_with("Mittwoch, 18. November: Arbeitszeit 11 Std., Pausen 0 Min. Hinweis: Bei mehr als 9 Std."), "{}", texts[0]);
         assert_eq!(texts[1], "Arbeit 07:30 bis 18:30 Uhr, 11 Std. Arbeitsbeginn manuell festgelegt");
         // Abwesenheit im Tageskopf.
         let mut off = Day::new(date(2026, 11, 19));

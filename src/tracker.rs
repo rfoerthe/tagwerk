@@ -73,12 +73,17 @@ pub enum Refused {
     StartNotBeforeEnd(i64),
     /// Der Feierabend läge nicht nach dem manuellen Arbeitsbeginn (um diese Uhrzeit).
     EndNotAfterStart(i64),
+    InBreak(day::Break),
 }
 
 impl Refused {
     /// Meldung für den Benutzer.
     pub fn text(self) -> String {
         match self {
+            Refused::InBreak(b) => format!(
+                "Die Zeit liegt in der Pause von {} bis {} Uhr. Bitte beginne nach der Pause oder beende die Arbeit davor.",
+                day::fmt_clock(b.from), day::fmt_clock(b.to)
+            ),
             Refused::StartNotBeforeEnd(end) => {
                 format!("Der Arbeitsbeginn muss vor dem Feierabend um {} Uhr liegen.", day::fmt_clock(end))
             }
@@ -93,7 +98,11 @@ impl Refused {
 pub struct TodayInfo {
     pub work_secs: i64,
     pub pause_secs: i64,
-    /// Effektiver Beginn (manuell oder erstes Entsperren).
+    /// Dauer für Erinnerungen einschließlich der Arbeit außerhalb des Rahmens.
+    pub actual_secs: i64,
+    /// Zu bearbeitende Grenze, auch wenn ein Telefonat davorliegt.
+    pub start_bound: Option<i64>,
+    /// Beginn der ersten tatsächlichen Tätigkeit.
     pub first_start: Option<i64>,
     /// Beginn wurde manuell festgelegt.
     pub start_manual: bool,
@@ -281,6 +290,7 @@ impl Tracker {
                 Some(since) if self.on_away() => Status::Away(since, self.away),
                 Some(since) if self.on_break() => Status::Break(since),
                 _ if self.counting(now.date()) == Some(false) => Status::FreeDay,
+                _ if !self.in_frame(now) && self.is_running() => Status::OutsideRunning,
                 _ if !self.in_frame(now) => Status::Outside,
                 _ if self.is_running() => Status::Running,
                 _ => Status::Paused,
@@ -466,6 +476,18 @@ impl Tracker {
         away
     }
 
+    /// Nach dem Wiederholen einer Löschung ist die Datenbank bereits korrigiert.
+    /// Die laufende Tätigkeit beenden, ohne sie erneut einzutragen.
+    pub fn discard_away(&mut self, now: NaiveDateTime, locked: bool) {
+        if self.on_away() {
+            self.pause_reason = PauseReason::Manual;
+            self.paused_since = Some(now);
+            if !locked {
+                self.start(now);
+            }
+        }
+    }
+
     pub fn today(&self, now: NaiveDateTime) -> TodayInfo {
         let snap = self.snapshot(now);
         let s = &self.settings;
@@ -475,6 +497,8 @@ impl Tracker {
         let mut info = TodayInfo {
             work_secs: 0,
             pause_secs: 0,
+            actual_secs: 0,
+            start_bound: None,
             first_start: None,
             start_manual: false,
             auto_first: None,
@@ -491,9 +515,12 @@ impl Tracker {
         if let Some(rec) = d.record(s) {
             info.work_secs = rec.shown_work_secs;
             info.pause_secs = rec.shown_pause_secs;
-            info.first_start = d.edit_bounds(s).0;
+            info.start_bound = d.edit_bounds(s).0;
+            info.first_start = d.report_bounds(s).0;
         }
-        info.stretch_secs = Day::current_stretch_secs(&d.spans(s));
+        let actual = d.actual_spans(s);
+        info.actual_secs = actual.iter().map(Span::len).sum();
+        info.stretch_secs = Day::current_stretch_secs(&actual);
         info.start_manual = d.start.is_some();
         info.auto_first = d.auto_bounds(s).map(|(first, _)| first);
         info.mode = d.mode();
@@ -541,6 +568,9 @@ impl Tracker {
         let at = at.map(|a| a.min(secs(now)));
         let snapshot = self.snapshot(now);
         if let Some(d) = snapshot.iter().find(|d| d.date == now.date()) {
+            if let Some(b) = at.and_then(|at| d.break_at_bound(at, true)) {
+                return Err(Refused::InBreak(b));
+            }
             let end = d.edit_bounds(&self.settings).1;
             if let Some(end) = end.filter(|end| !day::bounds_in_order(at, Some(*end))) {
                 if d.end.is_some() || at != Some(secs(now)) || !(self.is_running() || self.on_away()) {
@@ -572,8 +602,11 @@ impl Tracker {
         let at = closing_time(
             at.clamp(0, secs(now)),
             self.status(now).break_start(now.date()),
-            self.today(now).first_start,
+            self.today(now).start_bound,
         )?;
+        if let Some(b) = self.day(now.date()).and_then(|d| d.break_at_bound(at, false)) {
+            return Err(Refused::InBreak(b));
+        }
         if self.on_away() {
             let until = now.date().and_hms_opt(0, 0, 0).unwrap() + Duration::seconds(at);
             self.end_away(until);
@@ -1019,6 +1052,36 @@ mod tests {
     }
 
     #[test]
+    fn reminders_use_actual_work_even_when_credit_starts_later() {
+        use crate::rules::{BreakAlert, LimitAlert};
+        let mut t = Tracker::new(vec![], Settings::default());
+        t.start(dt(16, 6, 30));
+        let info = t.today(dt(16, 12, 31));
+        assert_eq!((info.stretch_secs, info.work_secs), (hm(6, 1), hm(5, 31)));
+        assert_eq!(BreakAlert::level(info.stretch_secs), Some(BreakAlert::Reached));
+        let info = t.today(dt(16, 16, 31));
+        assert_eq!((info.actual_secs, info.work_secs), (hm(10, 1), hm(9, 31)));
+        assert_eq!(LimitAlert::level(info.actual_secs), Some(LimitAlert::Reached));
+    }
+
+    #[test]
+    fn first_activity_is_not_the_manual_bound() {
+        let mut day = Day::new(dt(16, 0, 0).date());
+        day.add_period(hm(8, 0), hm(17, 0));
+        day.set_start(Some(hm(9, 0)));
+        day.add_work(hm(7, 0), hm(7, 30), "Telefonat");
+        day.add_break(hm(12, 0), hm(13, 0));
+        let mut t = Tracker::new(vec![day.clone()], Settings::default());
+        let now = dt(16, 17, 0);
+        let info = t.today(now);
+        assert_eq!(info.first_start, Some(hm(7, 0)));
+        assert_eq!(info.start_bound, Some(hm(9, 0)));
+        assert!(matches!(t.set_start(now, Some(hm(12, 30))), Err(Refused::InBreak(_))));
+        assert!(matches!(t.close_day(now, hm(12, 30)), Err(Refused::InBreak(_))));
+        assert_eq!(t.snapshot(now), [day]);
+    }
+
+    #[test]
     fn pause_counted_as_work() {
         let mut t = Tracker::new(vec![], Settings::default());
         t.start(dt(16, 8, 0));
@@ -1157,6 +1220,19 @@ mod tests {
         assert!(matches!(&info.warnings[..], [Warning::OutsideFrame { spans, .. }] if spans.len() == 1));
         // Zurücksetzen heißt: ab dem ersten Entsperren, auch wenn es vor dem Rahmen liegt.
         assert_eq!(info.auto_first, Some(hm(6, 30)));
+    }
+
+    #[test]
+    fn consistency_outside_status_separates_capture_and_credit() {
+        let mut t = Tracker::new(vec![], Settings::default());
+        let at = dt(16, 6, 45);
+        t.start(dt(16, 6, 0));
+        assert_eq!(t.status(at), Status::OutsideRunning);
+        assert!(t.status(at).running());
+        assert_eq!(t.today(at).work_secs, 0);
+        t.stop(at, PauseReason::Locked);
+        assert_eq!(t.status(at), Status::Outside);
+        assert!(!t.status(at).running());
     }
 
     #[test]

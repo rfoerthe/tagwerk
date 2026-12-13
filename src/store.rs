@@ -187,6 +187,7 @@ pub struct Db {
     conn: Connection,
     dir: PathBuf,
     data_version: i64,
+    pub migration_notice: Option<String>,
 }
 
 impl Db {
@@ -198,7 +199,7 @@ impl Db {
 
     /// Wie [`Db::open`] im Ordner `dir`; ist die Datenbank verschlüsselt, kommt der Schlüssel
     /// aus dem Schlüsselbund (Fehler: [`crypt::KeyError`]).
-    fn open_in(dir: &Path) -> Result<Db> {
+    pub(crate) fn open_in(dir: &Path) -> Result<Db> {
         let key = if crypt::is_encrypted(&dir.join(DB_FILE))? { Some(crypt::stored_key(dir)?) } else { None };
         Self::open_with(dir, key.as_ref())
     }
@@ -211,8 +212,11 @@ impl Db {
         crypt::unlock(&conn, key)?;
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        init_schema(&mut conn, dir)?;
-        let mut db = Db { conn, dir: dir.to_path_buf(), data_version: 0 };
+        let migration_notice = init_schema(&mut conn, dir)?;
+        let mut db = Db { conn, dir: dir.to_path_buf(), data_version: 0, migration_notice };
+        if let Some(message) = &db.migration_notice {
+            eprintln!("Tagwerk: {message}");
+        }
         db.data_version = db.read_data_version()?;
         Ok(db)
     }
@@ -262,8 +266,22 @@ impl Db {
     /// vorher sichert Tagwerk die Datenbank eigens dafür, damit sich der Import zurücknehmen
     /// lässt. Gibt den Pfad der Sicherung zurück (`None`: Es gab noch nichts zu sichern).
     pub fn import_days(&mut self, days: &[Day], now: NaiveDateTime) -> Result<Option<PathBuf>> {
-        let name = format!("tagwerk-{}-vor-import-{}.db", date_key(now.date()), now.format("%H%M%S"));
-        let backup = self.backup_to(&self.backup_dir().join(name))?;
+        // Auch mehrere Importe in derselben Sekunde brauchen eigene Sicherungen.
+        // Der Zähler läuft bei der Rotation der ältesten Sicherungen weiter.
+        let prefix = format!("tagwerk-{}-vor-import-{}", date_key(now.date()), now.format("%H%M%S"));
+        let dir = self.backup_dir();
+        fs::create_dir_all(&dir)?;
+        let mut next = 0;
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|s| s.strip_suffix(".db")) else {
+                continue;
+            };
+            let index = suffix.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+            next = next.max(index.checked_add(1).ok_or("Zu viele Importsicherungen")?);
+        }
+        let name = if next == 0 { format!("{prefix}.db") } else { format!("{prefix}_{next:06}.db") };
+        let backup = self.backup_to(&dir.join(name))?;
         self.save_days(days, &[], now)?;
         Ok(backup)
     }
@@ -471,7 +489,8 @@ pub fn drop_stale_free_days(days: &mut Vec<Day>, s: &Settings) {
     days.retain(|d| !d.is_empty());
 }
 
-fn init_schema(conn: &mut Connection, dir: &Path) -> Result<()> {
+fn init_schema(conn: &mut Connection, dir: &Path) -> Result<Option<String>> {
+    let mut skipped = None;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
@@ -505,18 +524,34 @@ fn init_schema(conn: &mut Connection, dir: &Path) -> Result<()> {
         let legacy = dir.join(LEGACY_FILE);
         if legacy.exists() {
             imported_file = Some(legacy.clone());
-            for d in &parse_file(&fs::read_to_string(&legacy)?) {
+            let import = check_import(parse_file(&fs::read_to_string(&legacy)?), chrono::Local::now().naive_local());
+            if !import.skipped.is_empty() {
+                skipped = Some(import.skipped_text());
+            }
+            for d in &import.days {
                 write_day(&tx, d)?;
             }
         }
     }
     tx.commit()?;
     if let Some(file) = imported_file {
-        if let Err(e) = fs::rename(&file, dir.join(LEGACY_IMPORTED)) {
+        let archive = dir.join(LEGACY_IMPORTED);
+        let original = if archive.exists() {
+            file
+        } else if let Err(e) = fs::rename(&file, &archive) {
             eprintln!("Tagwerk: {} konnte nicht umbenannt werden: {e}", file.display());
+            file
+        } else {
+            archive
+        };
+        if let Some(reason) = skipped {
+            return Ok(Some(format!(
+                "{reason} Die ursprüngliche Datei ist unter {} erhalten. Korrigiere die betroffenen Tage und importiere sie erneut.",
+                original.display()
+            )));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn load_between(conn: &Connection, from: &str, to: &str) -> Result<Vec<Day>> {
@@ -796,13 +831,20 @@ pub fn parse_file(text: &str) -> Vec<Day> {
                 } else if kind.contains("pause") {
                     // „läuft“ (offene Pause früherer Versionen) wird ignoriert.
                     if let Some(to) = to {
-                        d.breaks.push(Break { from, to: to.max(from) });
-                        d.sort_breaks();
+                        d.add_break(from, to);
                     }
                 } else if kind.contains("ohne mac") || kind.contains("arbeit") {
                     if let Some(to) = to {
                         let note = cells.get(4).copied().unwrap_or("");
-                        d.add_work(from, to, if note == "–" { "" } else { note });
+                        // Erst alle Tätigkeiten sammeln. add_work würde frühere
+                        // Zeilen bereits vor der Konfliktprüfung überschreiben.
+                        if to > from {
+                            d.work.push(day::WorkBlock {
+                                from,
+                                to,
+                                note: if note == "–" { String::new() } else { note.to_string() },
+                            });
+                        }
                     }
                 }
             }
@@ -813,6 +855,10 @@ pub fn parse_file(text: &str) -> Vec<Day> {
             }
             _ => {}
         }
+    }
+
+    for d in &mut days {
+        d.work.sort_by_key(|w| (w.from, w.to));
     }
 
     // Ältere Datei ohne Perioden: aus der Übersicht ableiten.
@@ -864,7 +910,8 @@ impl Import {
 
 /// Prüft eingelesene Tage ([`parse_file`]) auf das, was auch das Fenster „Aufzeichnungen“ nicht
 /// zulässt: Zeiten in der Zukunft, einen Arbeitsbeginn, der nicht vor dem Feierabend liegt,
-/// eine ganztägige Abwesenheit neben anderen Einträgen. Solche Tage werden übersprungen –
+/// überlappende Tätigkeiten oder Pausen, Grenzen innerhalb einer Pause oder eine ganztägige
+/// Abwesenheit neben anderen Einträgen. Solche Tage werden übersprungen –
 /// eine Datei von Hand oder aus einer älteren Version brächte sonst Tage in die Datenbank, die
 /// falsch rechnen und sich im Fenster nicht mehr herstellen ließen. Pausen ohne Dauer entfallen
 /// stillschweigend.
@@ -872,7 +919,9 @@ pub fn check_import(days: Vec<Day>, now: NaiveDateTime) -> Import {
     let (today, clock) = (now.date(), day::secs_of(now.time()));
     let mut out = Import { days: Vec::new(), skipped: Vec::new() };
     for mut d in days {
+        d.work.sort_by_key(|w| (w.from, w.to));
         d.breaks.retain(|b| b.to > b.from);
+        d.sort_breaks();
         let latest = [
             d.periods.last().map(|p| p.to),
             d.work.last().map(|w| w.to),
@@ -889,6 +938,12 @@ pub fn check_import(days: Vec<Day>, now: NaiveDateTime) -> Import {
             Some("Zeiten nach der jetzigen Uhrzeit")
         } else if !day::bounds_in_order(d.start, d.end) {
             Some("Arbeitsbeginn nicht vor dem Feierabend")
+        } else if d.work.windows(2).any(|pair| pair[0].to > pair[1].from) {
+            Some("überlappende Tätigkeiten ohne Mac")
+        } else if d.breaks.windows(2).any(|pair| pair[0].to > pair[1].from) {
+            Some("überlappende Pausen")
+        } else if d.bound_in_break() {
+            Some("Arbeitsbeginn oder Feierabend innerhalb einer Pause")
         } else if d.locks_entries() && d.has_entries() {
             Some("ganztägige Abwesenheit neben anderen Einträgen")
         } else {
@@ -1005,6 +1060,9 @@ pub struct ReportDay {
     pub first_start: Option<i64>,
     pub last_end: Option<i64>,
     pub work: i64,
+    /// Auch ein Abschnitt innerhalb derselben Minute zählt als Arbeitstag.
+    has_work: bool,
+    has_balance: bool,
     pub pause: i64,
     /// Arbeitszeit, die in den Saldo eingeht (siehe [`Settings::counted_work`]; an einem freien
     /// Tag, an dem sie nicht zählt, 0).
@@ -1041,6 +1099,8 @@ impl Report {
                     first_start,
                     last_end,
                     work: r.shown_work_secs,
+                    has_work: r.work_secs > 0,
+                    has_balance: settings.day_balance(d, &r, today).is_some(),
                     pause: r.shown_pause_secs,
                     counted: settings.counted_work(d.date, r.shown_work_secs),
                     target: settings.counted_target(d, &r, today),
@@ -1056,6 +1116,8 @@ impl Report {
             first_start: None,
             last_end: None,
             work: 0,
+            has_work: false,
+            has_balance: true,
             pause: 0,
             counted: 0,
             target: settings.daily_target(date),
@@ -1070,7 +1132,7 @@ impl Report {
     /// Summen: Arbeitszeit, Pausen, Soll und Zahl der Tage mit Arbeitszeit.
     pub fn totals(&self) -> (i64, i64, i64, usize) {
         self.days.iter().fold((0, 0, 0, 0), |(w, p, t, n), d| {
-            (w + d.work, p + d.pause, t + d.target, n + (d.work > 0) as usize)
+            (w + d.work, p + d.pause, t + d.target, n + usize::from(d.has_work))
         })
     }
 
@@ -1089,7 +1151,7 @@ impl ReportDay {
     /// Gibt es einen Saldo – Arbeitszeit, die zählt, oder ein Soll? Arbeit an einem freien Tag,
     /// die nicht zählt, hat keinen.
     pub fn has_balance(&self) -> bool {
-        self.counted > 0 || self.target > 0
+        self.has_balance
     }
 }
 
@@ -1318,6 +1380,8 @@ pub enum Status {
     Away(NaiveDateTime, Activity),
     /// Außerhalb des Arbeitszeitrahmens: es wird nichts gezählt.
     Outside,
+    /// Automatische Erfassung läuft außerhalb des Rahmens.
+    OutsideRunning,
     /// Freier Tag ohne „Heute erfassen“: es wird erfasst, aber nicht gezählt.
     FreeDay,
     Closed,
@@ -1328,6 +1392,10 @@ pub enum Status {
 const STATUS_TIME: &str = "%Y-%m-%dT%H:%M:%S";
 
 impl Status {
+    pub fn running(self) -> bool {
+        matches!(self, Self::Running | Self::OutsideRunning | Self::Away(..))
+    }
+
     /// Während „Arbeit unterbrechen“ ist der Pausenbeginn der späteste Feierabend.
     pub fn break_start(self, date: NaiveDate) -> Option<i64> {
         match self {
@@ -1343,6 +1411,7 @@ impl Status {
             Status::Break(since) => format!("break {}", since.format(STATUS_TIME)),
             Status::Away(since, a) => format!("away {} {}", since.format(STATUS_TIME), a.key()),
             Status::Outside => "outside".into(),
+            Status::OutsideRunning => "outside running".into(),
             Status::FreeDay => "free".into(),
             Status::Closed => "closed".into(),
             Status::Absent => "absent".into(),
@@ -1359,6 +1428,7 @@ impl Status {
                 let since = NaiveDateTime::parse_from_str(words.next()?, STATUS_TIME).ok()?;
                 Some(Status::Away(since, Activity::from_key(words.next().unwrap_or(""))))
             }
+            "outside" if words.next() == Some("running") => Some(Status::OutsideRunning),
             "outside" => Some(Status::Outside),
             "free" => Some(Status::FreeDay),
             "closed" => Some(Status::Closed),
@@ -1396,6 +1466,7 @@ mod tests {
             Status::Away(since, Activity::Meeting),
             Status::Away(since, Activity::Other),
             Status::Outside,
+            Status::OutsideRunning,
             Status::FreeDay,
             Status::Closed,
             Status::Absent,
@@ -1464,6 +1535,25 @@ mod tests {
     }
 
     #[test]
+    fn markdown_order_does_not_change_the_meeting_or_its_pause() {
+        let work = "| 16.11.2026 | Arbeit ohne Mac | 11:00 | 14:00 | Meeting |";
+        let pause = "| 16.11.2026 | Pause | 12:00 | 12:30 | |";
+        let load = |a, b| check_import(parse_file(&format!("## Korrekturen\n{a}\n{b}")), now());
+        let original = load(work, pause);
+        assert_eq!(original, load(pause, work));
+        assert_eq!(original.days[0].record(&st()).unwrap().work_secs, h(2, 30));
+        assert_eq!(original.days[0].work[0].span(), Span::new(h(11, 0), h(14, 0)));
+        let mut day = original.days[0].clone();
+        day.add_break(h(11, 45), h(12, 15));
+        let result = check_import(vec![day], now());
+        assert!(result.days.is_empty());
+        assert_eq!(result.skipped, [(date(16), "überlappende Pausen".to_string())]);
+        let mut day = original.days[0].clone();
+        day.start = Some(h(12, 10));
+        assert!(check_import(vec![day], now()).days.is_empty());
+    }
+
+    #[test]
     fn db_roundtrip_and_partial_save() {
         let dir = temp_dir("roundtrip");
         let mut db = Db::open_in(&dir).unwrap();
@@ -1497,6 +1587,47 @@ mod tests {
         assert!(a.load().unwrap()[0].breaks.is_empty());
         assert!(!a.changed_externally());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consistency_reject_overlapping_activities_in_both_orders() {
+        let meeting = "| 16.11.2026 | Arbeit ohne Mac | 11:00 | 14:00 | Meeting |";
+        let call = "| 16.11.2026 | Arbeit ohne Mac | 12:00 | 12:30 | Telefonat |";
+        let load = |a, b| check_import(parse_file(&format!("## Korrekturen\n{a}\n{b}")), now());
+        let result = load(meeting, call);
+        assert!(result.days.is_empty());
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result, load(call, meeting));
+    }
+
+    #[test]
+    fn consistency_migration_and_manual_import_accept_the_same_days() {
+        let dir = temp_dir("migration-check");
+        let text = "## Korrekturen\n| 15.11.2020 | Pause | 12:00 | 12:30 | |\n\
+                    | 15.11.2020 | Pause | 12:15 | 12:45 | |\n## Erfasste Perioden\n\
+                    | 15.11.2020 | 08:00 | 17:00 |\n| 16.11.2020 | 08:00 | 09:00 |";
+        fs::write(dir.join(LEGACY_FILE), text).unwrap();
+        let db = Db::open_in(&dir).unwrap();
+        let expected = check_import(parse_file(text), now());
+        assert_eq!(expected.days.len(), 1);
+        assert_eq!(db.load().unwrap(), expected.days);
+        assert!(db.migration_notice.as_ref().unwrap().contains("überlappende Pausen"));
+        assert_eq!(fs::read_to_string(dir.join(LEGACY_IMPORTED)).unwrap(), text);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consistency_subminute_day_retains_count_and_balance() {
+        let mut d = Day::new(date(16));
+        d.add_period(h(9, 0) + 10, h(9, 0) + 50);
+        let days = [d];
+        let report = Report::new(&days, date(16), date(16), date(16), &st());
+        assert_eq!(report.totals(), (0, 0, 0, 1));
+        assert!(report.days[0].has_balance());
+        assert!(export_csv(&report).contains(";0:00;+0:00;"));
+        let md = export_markdown(&days, date(16), date(16), date(16).and_hms_opt(10, 0, 0).unwrap(), &st());
+        assert!(md.contains("1 Arbeitstag") && md.contains("+0:00 h"));
     }
 
     #[test]
@@ -1963,6 +2094,23 @@ mod tests {
         let days = sample_days();
         let md = export_markdown(&days, date(16), date(17), now(), &st());
         assert_eq!(check_import(parse_file(&md), now()), Import { days, skipped: Vec::new() });
+    }
+
+    #[test]
+    fn consistency_rapid_imports_preserve_distinct_backups() {
+        let dir = temp_dir("rapid-import");
+        let mut db = Db::open_in(&dir).unwrap();
+        let days = sample_days();
+        db.import_days(&days, now()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..MAX_BACKUPS + 3 {
+            let path = db.import_days(&days, now()).unwrap().unwrap();
+            assert!(path.exists());
+            assert!(seen.insert(path));
+        }
+        assert_eq!(db.load().unwrap(), days);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

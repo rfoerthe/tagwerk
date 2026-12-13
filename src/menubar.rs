@@ -247,7 +247,7 @@ define_class!(
             }
             let (initial, end) = with_state(|s| {
                 let info = s.tracker.today(now());
-                (info.first_start, match info.mode {
+                (info.start_bound, match info.mode {
                     Mode::Closed(end) => Some(end),
                     Mode::Auto => None,
                 })
@@ -257,7 +257,7 @@ define_class!(
             let Some(at) = chosen_time(
                 tag,
                 "Arbeitsbeginn festlegen",
-                "Wann hat die Arbeit heute begonnen? Zeit außerhalb des Arbeitszeitrahmens wird separat angezeigt.",
+                "Ab wann soll die Arbeit heute erfasst werden? Eine neue Grenze kürzt frühere Tätigkeiten ohne Mac.",
                 initial,
                 (None, end.map(|e| (e - 1).max(0) / 60 * 60)),
             ) else {
@@ -275,7 +275,7 @@ define_class!(
         #[unsafe(method(closeDay:))]
         fn close_day(&self, sender: Option<&NSMenuItem>) {
             let tag = sender.map(|s| s.tag()).unwrap_or(0);
-            let earliest = with_state(|s| s.tracker.today(now()).first_start).flatten();
+            let earliest = with_state(|s| s.tracker.today(now()).start_bound).flatten();
             let Some(at) = chosen_time(
                 tag,
                 "Feierabend",
@@ -798,10 +798,12 @@ fn records_changed(restore: Option<store::Status>) {
     with_state(|s| {
         let t = now();
         let stopped = s.tracker.free_day(t.date()) == Some(FreeDay::Stopped);
-        let closed = matches!(s.tracker.mode(t), Mode::Closed(_));
         if s.sync_from_db(t) {
-            let reopened = closed && restore.is_some() && s.tracker.mode(t) == Mode::Auto;
-            if reopened || stopped && s.tracker.free_day(t.date()) != Some(FreeDay::Stopped) {
+            if restore == Some(store::Status::Running) {
+                // Wiederholen von „Arbeit ohne Mac entfernen“: Der Abschnitt
+                // ist bereits gelöscht und darf beim Start nicht zurückkommen.
+                s.tracker.discard_away(t, screen_locked());
+            } else if restore.is_some() || stopped && s.tracker.free_day(t.date()) != Some(FreeDay::Stopped) {
                 s.tracker.resume_activity(restore, t, screen_locked());
             }
         }
@@ -1010,9 +1012,14 @@ impl AppState {
         let pauses = store::fmt_hm(info.pause_secs);
         self.items.pauses.set(&rich(&[("Pausen heute:  ", Tone::Label), (&pauses, Tone::Value)]));
         let first = info.first_start.map(|f| format!("{} Uhr", fmt_clock(f)));
-        let mut parts = vec![("Beginn heute:  ", Tone::Label), (first.as_deref().unwrap_or("–"), Tone::Value)];
-        if info.start_manual {
+        let mut parts = vec![("Erste Tätigkeit:  ", Tone::Label), (first.as_deref().unwrap_or("–"), Tone::Value)];
+        if info.start_manual && info.first_start == info.start_bound {
             parts.push(("  (manuell)", Tone::Muted));
+        }
+        let bound = info.start_bound.filter(|_| info.start_manual && info.first_start != info.start_bound)
+            .map(|at| format!("  (Beginn festgelegt auf {})", fmt_clock(at)));
+        if let Some(text) = &bound {
+            parts.push((text, Tone::Muted));
         }
         self.items.first.set(&rich(&parts));
         // Fehler und Hinweise brechen um, statt das Menü zu verbreitern: höchstens so breit wie
@@ -1071,7 +1078,7 @@ impl AppState {
         let away = self.tracker.on_away();
         // Die Stände laufen immer mit; gemeldet wird nur, was in den Einstellungen an ist.
         let (notify_limit, notify_break) = (self.tracker.settings.notify_limit, self.tracker.settings.notify_break);
-        if let Some(alert) = self.limit.update(t.date(), info.work_secs, running || away).filter(|_| notify_limit) {
+        if let Some(alert) = self.limit.update(t.date(), info.actual_secs, running || away).filter(|_| notify_limit) {
             notify::post(alert);
         }
         if let Some(alert) = self.breaks.update(t.date(), info.stretch_secs, running || away).filter(|_| notify_break) {
@@ -1191,8 +1198,7 @@ impl AppState {
             settings: self.tracker.settings.clone(),
             now: t,
             // Nach Feierabend wird zwar weiter aufgezeichnet, aber nichts läuft mehr mit.
-            running: (self.tracker.is_running() || self.tracker.on_away())
-                && !matches!(self.tracker.mode(t), Mode::Closed(_)),
+            running: self.tracker.status(t).running(),
         }
     }
 }
@@ -1231,6 +1237,10 @@ fn status_line(tracker: &Tracker, t: NaiveDateTime) -> (String, IconKind) {
             ("Freier Tag – Erfassung aus".to_string(), IconKind::Outside)
         }
         (store::Status::FreeDay, _) => ("Freier Tag – Erfassung zählt nicht".to_string(), IconKind::Outside),
+        (store::Status::OutsideRunning, _) => (
+            format!("Erfassung läuft außerhalb des Arbeitszeitrahmens ({})", settings.rules(t.date()).frame_text()),
+            IconKind::Outside,
+        ),
         (store::Status::Outside, _) => {
             (format!("Außerhalb des Arbeitszeitrahmens ({})", settings.rules(t.date()).frame_text()), IconKind::Outside)
         }
@@ -2108,6 +2118,14 @@ pub fn run(screenshot: Option<std::path::PathBuf>) {
     let Some(db) = open_db(mtm) else {
         return;
     };
+    if let Some(message) = db.migration_notice.as_ref().filter(|_| screenshot.is_none()) {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&ns("Nicht alle Tage wurden übernommen"));
+        alert.setInformativeText(&ns(message));
+        alert.addButtonWithTitle(&ns("OK"));
+        activate_app(mtm);
+        alert.runModal();
+    }
     // Lässt sich die Datenbank öffnen, aber nicht lesen, läuft Tagwerk mit leerem Stand weiter –
     // das steht dann im Menü, statt unbemerkt zu bleiben.
     let mut db_error = None;
@@ -2134,7 +2152,7 @@ pub fn run(screenshot: Option<std::path::PathBuf>) {
 
     // Bereits erreichte Schwellen (Höchstarbeitszeit, Pause) nicht noch einmal melden.
     let today = tracker.today(t);
-    let limit = LimitWatch::init(t.date(), today.work_secs);
+    let limit = LimitWatch::init(t.date(), today.actual_secs);
     let breaks = BreakWatch::init(t.date(), today.stretch_secs);
     notify::init(mtm, running_from_bundle());
     notify::on_lock_answer(lock_answered);
@@ -2343,7 +2361,7 @@ mod tests {
                 warning_title(&rules::Warning::LongStretch { work: 7 * 3600, outside: false }.text()),
                 rich(&[("Heute gearbeitet:  ", Tone::Label), ("3:57 h", Tone::Value), ("  von 7:48 h", Tone::Muted)]),
                 rich(&[("Pausen heute:  ", Tone::Label), ("0:35 h", Tone::Value)]),
-                rich(&[("Beginn heute:  ", Tone::Label), ("12:42 Uhr", Tone::Value), ("  (manuell)", Tone::Muted)]),
+                rich(&[("Erste Tätigkeit:  ", Tone::Label), ("12:42 Uhr", Tone::Value), ("  (manuell)", Tone::Muted)]),
                 rich(&[("Saldo diese Woche:  ", Tone::Label), ("−3:51 h", Tone::Bad)]),
                 rich(&[("Saldo diese Woche:  ", Tone::Label), ("+1:12 h", Tone::Good)]),
             ];
