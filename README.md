@@ -681,7 +681,7 @@ Tagwerk sucht kurz nach dem Start und danach stündlich in den
 Version, außerdem beim Öffnen des Menüs, wenn die letzte Suche länger als 15 Minuten her
 ist. Eine neue Version meldet eine Mitteilung (einmal je Version) und ein Banner ganz oben
 im Menü; installiert wird sie von dort oder unter Einstellungen › Updates mit „Laden und
-installieren“. Beta-Versionen (Vorabversionen wie `1.10.0-beta.1`) gibt es nur mit „Beta-Updates
+installieren“. Beta-Versionen (Vorabversionen wie `2.1.0-beta.1`) gibt es nur mit „Beta-Updates
 erhalten“. Wer Versionen überspringt, sieht die Neuigkeiten aller dazwischen.
 
 Beim Installieren lädt Tagwerk das DMG des Releases (nur über HTTPS von
@@ -697,7 +697,7 @@ GitHub-API (mit der installierten Version im User-Agent). Sie lässt sich unter 
 Updates abschalten. Installieren kann nur die signierte `Tagwerk.app` in der
 Menüleisten-App; bei einem ad hoc signierten Build (`./build.sh --no-sign`) oder `cargo run`
 wird nur gesucht, das Update lässt sich dann auf GitHub laden. Zum Ausprobieren der
-Oberfläche täuscht `TAGWERK_SIMULATE_UPDATE=1.10.0` ein verfügbares Update vor.
+Oberfläche täuscht `TAGWERK_SIMULATE_UPDATE=2.1.0` ein verfügbares Update vor.
 
 ## Kommandozeile
 

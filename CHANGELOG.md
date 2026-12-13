@@ -6,11 +6,55 @@ folgen der [Semantischen Versionierung](https://semver.org/lang/de/).
 
 ## [Unveröffentlicht]
 
+## [2.0.0] - 2026-12-13
+
+### Zusammenfassung
+Pausen lassen sich jetzt direkt in der Wochenansicht und im Inspektor korrigieren.
+Wer zum Beispiel während einer Mac-Sperre telefoniert hat, kann die Pause verkürzen
+und die frei gewordene Zeit als Telefonat erfassen. Tagwerk zeigt außerdem den
+tatsächlichen Arbeitsbeginn und Feierabend an. Für das Zeitkonto zählt weiterhin
+nur die Arbeit im eingestellten Arbeitszeitrahmen.
+
+### Hinzugefügt
+- Im Inspektor steht bei jeder Pause, ob Tagwerk sie automatisch erkannt hat, ob sie
+  von Hand eingetragen wurde oder ob sie beides kombiniert. Alle drei Arten lassen
+  sich ändern, entfernen oder vollständig als „Arbeit ohne Mac“ erfassen. In der
+  Wochenansicht öffnet ein Rechtsklick diese Aktionen.
+- Beim Verkürzen oder Entfernen einer Pause fragt Tagwerk für die frei werdenden
+  automatischen Lücken nach dem Grund für die Arbeit ohne Mac. Die ursprünglichen
+  Sperrzeiten bleiben erhalten. ⌘Z nimmt die gesamte Änderung in einem Schritt zurück.
+- Per Rechtsklick auf einen Arbeitsabschnitt lässt sich in der Woche eine Pause
+  eintragen, auch während eines Meetings. Die Ansicht lässt sich auf alle 24 Stunden
+  erweitern.
+
 ### Geändert
-- Menü: Ein verfügbares Update steht ganz oben jetzt als farbiges Banner (wie in Barforge) –
-  in Akzentfarbe, bei einer Beta orange, mit „Update verfügbar“, der Version und einer Kapsel
-  „Aktualisieren“. Bisher war es eine unauffällige Zeile „Auf Tagwerk … aktualisieren“, die
-  zwischen den übrigen Einträgen kaum auffiel.
+- Arbeitsbeginn und Feierabend lassen sich auch außerhalb des Arbeitszeitrahmens
+  festlegen. Bei einem Rahmen ab 07:00 Uhr zeigt Tagwerk für Arbeit von 06:30 bis
+  08:00 Uhr den Beginn um 06:30 Uhr an und rechnet eine Stunde an. Das gilt auch
+  für die Übersichten in CSV, PDF und Markdown.
+- Hinweise zu Pausen, Ruhezeit und Höchstarbeitszeit sowie die Erinnerungen im
+  Tagesverlauf berücksichtigen auch die tatsächliche Arbeit außerhalb des Rahmens.
+- Eine neu eingetragene Pause in einem Meeting lässt den ursprünglichen Termin
+  bestehen. Wer die Pause verschiebt oder löscht, sieht die entsprechende Zeit
+  wieder als Meeting. Bereits in älteren Versionen gelöschte Teile eines Termins
+  lassen sich nicht wiederherstellen.
+- Beim Markdown-Import und bei der automatischen Übernahme älterer Aufzeichnungen
+  gelten dieselben Prüfungen. Eine Pause darf ein Meeting überlagern, unabhängig von
+  der Reihenfolge der Einträge. Überschneiden sich zwei Pausen oder zwei Tätigkeiten
+  ohne Mac, überspringt Tagwerk den betroffenen Tag mit einem Hinweis.
+- Ein farbiges Banner oben im Menü zeigt verfügbare Updates mit Versionsnummer und
+  „Aktualisieren“ an. Für Beta-Versionen ist das Banner orange.
+- Das Testdatenskript prüft die erzeugte Datenbank, die Tageswerte im CSV-Export
+  und den erneuten Markdown-Import. Mit `testdata/testdb.sh --check` lassen sich
+  vorhandene Testdaten erneut prüfen.
+
+### Behoben
+- An rein manuell erfassten Tagen mit Beginn und Feierabend bleibt die Arbeitszeit
+  zwischen mehreren Meetings erhalten. Eingetragene Pausen werden abgezogen.
+- Beim Widerrufen und Wiederholen von Korrekturen bleiben zwischenzeitlich erfasste
+  Arbeitszeiten erhalten. Laufende Meetings und Unterbrechungen werden berücksichtigt.
+- Aufeinanderfolgende Importe innerhalb derselben Sekunde erhalten jeweils eine
+  eigene Sicherung.
 
 ## [1.9.1] - 2026-11-24
 
@@ -721,7 +765,8 @@ als Markdown. Alle Daten bleiben lokal auf dem Mac.
   notarisiert es und installiert sie auf Wunsch nach `/Applications`.
 - `github-release.sh` veröffentlicht ein geprüftes DMG als Release auf GitHub.
 
-[Unveröffentlicht]: https://github.com/rfoerthe/tagwerk/compare/v1.9.1...HEAD
+[Unveröffentlicht]: https://github.com/rfoerthe/tagwerk/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/rfoerthe/tagwerk/compare/v1.9.1...v2.0.0
 [1.9.1]: https://github.com/rfoerthe/tagwerk/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/rfoerthe/tagwerk/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/rfoerthe/tagwerk/compare/v1.7.0...v1.8.0
